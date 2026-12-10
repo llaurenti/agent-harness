@@ -12,13 +12,16 @@ A reusable, zero-dependency (Python 3.12+ standard library only) personal agent 
   - `prompt`: Offline stdout runtime adapter suitable for any LLM CLI.
 - **Secret & forbidden-term guardrails:** Detect common credential patterns and TOML-configured case-insensitive forbidden terms/regexes without echoing raw sensitive matches (`[MATCH:REDACTED]`), plus advisory sentence counting that ignores URLs, decimal numbers, and common abbreviations.
 - **Memory & sandbox seams:** Subprocess adapters for `ai-memory` (`due`, `recall`, `remember --kind session`, `remind`) and `agent-sandbox` policy readiness checks.
-- **Fail-closed two-level kill switch (`pause` / `resume`):** Global (`<var-dir>/KILL_SWITCH`) and per-agent (`<var-dir>/paused/<agent-id>.json`) emergency stop checked before `spawn`, `tick`, and external-action CLIs (`funnel transition ... submitted|followed_up`).
-- **Deterministic 0-token loop (`tick`) + append-only audit log (`audit.jsonl`):** Anti-silent-failure contract (`exit_code` or `nonempty_json`; invalid JSON / non-zero exit / timeout triggers `ERROR` alert), secret scrubbing before persistence, and idempotent `ai-memory` notifications only on `SIGNAL` or `ERROR` (zero spam on `NOOP`).
+- **Fail-closed two-level kill switch (`pause` / `resume`):** Global (`<var-dir>/KILL_SWITCH`) and per-agent (`<var-dir>/paused/<agent-id>.json`) emergency stop checked before `spawn`, `tick`, `claim`, and external-action CLIs.
+- **Deterministic 0-token loop (`tick`) + append-only audit log (`audit.jsonl`):** Anti-silent-failure contract (`exit_code` or `nonempty_json`; invalid JSON / non-zero exit / timeout triggers `ERROR` alert), secret scrubbing before persistence, and idempotent `ai-memory` notifications (`on_signal = "notify"`) or `agent-bus` task dispatch (`on_signal = "dispatch"` with `dispatch_to`, `dispatch_kind`, `dispatch_ttl_hops`, `dispatch_max_cost_usd`) only on `SIGNAL` or `ERROR` (zero spam on `NOOP`).
+- **v0.3 Harness Mesh peer cell integration (`[bus]`):** Register and participate as a peer cell (`cell_id`, `role`, `driver`) over [`agent-bus`](https://github.com/llaurenti/agent-bus) via `claim`, `turn-check`, `emit`, and `fail-claim`.
+- **Fenced workspace isolation (`[resources]`):** Acquire Kleppmann monotonic `fencing_epoch` `WRITE` leases across `isolation = "none" | "in_place" | "git_worktree"` modes (`locks`, `lease_ttl_seconds`, `worktree_root`) with heartbeat lease renewal during `turn-check`.
+- **Rolling 24-hour USD budget circuit breaker (`[budget]`):** Enforce `max_daily_usd` and `max_turn_usd` spend caps from the append-only audit log and automatically trigger `on_exceed = "pause_agent"` before runaway loops accumulate cost.
 
 ## Layout
 
 ```text
-modules/agent-harness/
+agent-harness/
 ├── pyproject.toml
 ├── README.md
 ├── bin/agent-harness
@@ -30,8 +33,11 @@ modules/agent-harness/
 │   ├── services.py
 │   ├── cli.py
 │   └── adapters/
+│       ├── audit_jsonl.py
+│       ├── bus_cli.py
 │       ├── command_runner.py
 │       ├── guardrails_regex.py
+│       ├── kill_switch_file.py
 │       ├── memory_cli.py
 │       ├── registry_toml.py
 │       ├── runtime_antigravity.py
@@ -40,9 +46,12 @@ modules/agent-harness/
 │       └── session_json.py
 └── tests/
     ├── fakes.py
+    ├── test_adapters_and_cli.py
+    ├── test_bus_mesh_v03.py
     ├── test_domain_and_guardrails.py
-    ├── test_services.py
-    └── test_adapters_and_cli.py
+    ├── test_kill_switch_and_tick.py
+    ├── test_sanitization.py
+    └── test_services.py
 ```
 
 ## Example Manifest (`agents/release-triage/agent.toml`)
@@ -83,6 +92,31 @@ approval_gates = [
 # guardrails_file = "agents/release-triage/guardrails.toml"
 local_guardrails_file = "agents/release-triage/guardrails.local.toml"
 max_draft_sentences = 4
+
+[loop]
+detector_command = ["bin/release-status", "--pending-json"]
+detector_mode = "nonempty_json" # "exit_code" | "nonempty_json"
+on_signal = "dispatch"          # "notify" | "dispatch"
+dispatch_to = "role:release.executor"
+dispatch_kind = "task"
+dispatch_ttl_hops = 4
+dispatch_max_cost_usd = 0.50
+
+[bus]
+cell_id = "cell:workstation/release-triage"
+role = "release.executor"
+driver = "agent-harness"
+
+[resources]
+isolation = "git_worktree"      # "none" | "in_place" | "git_worktree"
+locks = ["tree:demo-repo"]
+lease_ttl_seconds = 900
+worktree_root = ".worktrees"
+
+[budget]
+max_daily_usd = 5.00
+max_turn_usd = 0.75
+on_exceed = "pause_agent"
 ```
 
 ### Guardrails TOML Schema
@@ -100,9 +134,10 @@ Global options (before subcommand; `--json` is also accepted on subcommands):
 - `--workspace-root PATH`
 - `--agents-dir PATH` (default: `<workspace-root>/agents`)
 - `--sessions-file PATH` (default: `<agents-dir>/var/sessions.json`)
-- `--memory-bin PATH` (default: `<workspace-root>/modules/ai-memory/bin/ai-memory`)
+- `--memory-bin PATH` (default: `AGENT_HARNESS_MEMORY_BIN`, `<workspace-root>/modules/ai-memory/bin/ai-memory`, sibling `../ai-memory/bin/ai-memory`, or `ai-memory` on `PATH`)
 - `--memory-dir PATH` (passed through to `ai-memory --memory-dir`)
 - `--memory-db PATH` (passed through to `ai-memory --db-path`)
+- `--bus-bin PATH` (default: `AGENT_HARNESS_BUS_BIN`, `<workspace-root>/modules/agent-bus/bin/agent-bus`, sibling `../agent-bus/bin/agent-bus`, or `agent-bus` on `PATH`)
 - `--json`
 
 Subcommands:
@@ -142,6 +177,11 @@ Exit codes:
 ```bash
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
+
+## Ecosystem
+
+- [`agent-bus`](https://github.com/llaurenti/agent-bus) — Zero-dependency decentralized message bus, service discovery, fenced `READ | WRITE | SLOT` resource leases, Causal Audit DAG, and stdio MCP server.
+- [`slm-eval-lab`](https://github.com/llaurenti/slm-eval-lab) — Calibrated 230-case evaluation harness and local SLM cascade benchmarks.
 
 ## License
 
