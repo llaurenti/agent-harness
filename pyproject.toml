@@ -19,3 +19,26 @@ where = ["src"]
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests"]
+
+[tool.invariants]
+max_module_lines = 500
+driving_adapters = []
+secret_scan_ignore = ["tests/test_domain_and_guardrails.py"]
+
+[tool.invariants.line_ratchet]
+"src/agent_harness/cli.py" = 1028
+"src/agent_harness/domain.py" = 822
+"src/agent_harness/services.py" = 1685
+"src/agent_harness/adapters/guardrails_regex.py" = 590
+
+[tool.invariants.allowed_skips."test_adapters_and_cli.TestAiMemoryCliAdapter.test_round_trip_remember_recall_and_due_in_isolated_temp_dir"]
+reason = "Requires legacy ai-memory binary; replaced by agent-memory in v0.4."
+remove_by = "agent-harness-v0.4"
+
+[tool.invariants.allowed_skips."test_adapters_and_cli.TestSessionStoreAdaptersAndCli.test_cli_end_to_end_from_external_cwd"]
+reason = "Requires legacy ai-memory binary; replaced by agent-memory in v0.4."
+remove_by = "agent-harness-v0.4"
+
+[tool.invariants.allowed_skips."test_kill_switch_and_tick.TestKillSwitchAuditAndTick.test_cli_pause_resume_tick_and_audit_end_to_end_workspace_agnostic"]
+reason = "Requires legacy ai-memory binary; replaced by agent-memory in v0.4."
+remove_by = "agent-harness-v0.4"

@@ -13,10 +13,10 @@ A reusable, zero-dependency (Python 3.12+ standard library only) personal agent 
 - **Secret & forbidden-term guardrails:** Detect common credential patterns and TOML-configured case-insensitive forbidden terms/regexes without echoing raw sensitive matches (`[MATCH:REDACTED]`), plus advisory sentence counting that ignores URLs, decimal numbers, and common abbreviations.
 - **Memory & sandbox seams:** Subprocess adapters for `ai-memory` (`due`, `recall`, `remember --kind session`, `remind`) and `agent-sandbox` policy readiness checks.
 - **Fail-closed two-level kill switch (`pause` / `resume`):** Global (`<var-dir>/KILL_SWITCH`) and per-agent (`<var-dir>/paused/<agent-id>.json`) emergency stop checked before `spawn`, `tick`, `claim`, and external-action CLIs.
-- **Deterministic 0-token loop (`tick`) + append-only audit log (`audit.jsonl`):** Anti-silent-failure contract (`exit_code` or `nonempty_json`; invalid JSON / non-zero exit / timeout triggers `ERROR` alert), secret scrubbing before persistence, and idempotent `ai-memory` notifications (`on_signal = "notify"`) or `agent-bus` task dispatch (`on_signal = "dispatch"` with `dispatch_to`, `dispatch_kind`, `dispatch_ttl_hops`, `dispatch_max_cost_usd`) only on `SIGNAL` or `ERROR` (zero spam on `NOOP`).
-- **v0.3 Harness Mesh peer cell integration (`[bus]`):** Register and participate as a peer cell (`cell_id`, `role`, `driver`) over [`agent-bus`](https://github.com/llaurenti/agent-bus) via `claim`, `turn-check`, `emit`, and `fail-claim`.
-- **Fenced workspace isolation (`[resources]`):** Acquire Kleppmann monotonic `fencing_epoch` `WRITE` leases across `isolation = "none" | "in_place" | "git_worktree"` modes (`locks`, `lease_ttl_seconds`, `worktree_root`) with heartbeat lease renewal during `turn-check`.
-- **Rolling 24-hour USD budget circuit breaker (`[budget]`):** Enforce `max_daily_usd` and `max_turn_usd` spend caps from the append-only audit log and automatically trigger `on_exceed = "pause_agent"` before runaway loops accumulate cost.
+- **Deterministic 0-token loop (`tick`) + append-only audit log (`audit.jsonl`):** Anti-silent-failure contract (`[loop].signal_mode = "exit_code" | "nonempty_json"`; invalid JSON / non-zero exit / timeout triggers `ERROR` alert), secret scrubbing before persistence, and idempotent `ai-memory` notifications (`on_signal = "notify"`) or `agent-bus` task dispatch (`on_signal = "dispatch"` with `dispatch_to`) only on `SIGNAL` or `ERROR` (zero spam on `NOOP`).
+- **v0.3 Harness Mesh peer cell integration (`[bus]`):** Register and participate as a peer cell (`node_id`, `capabilities`, `subscribes`, `emits_allowed`, `claim_lease_seconds`, `discovery_ttl_seconds`) over [`agent-bus`](https://github.com/llaurenti/agent-bus) via `claim`, `turn-check`, `emit`, and `fail-claim`.
+- **Fenced workspace isolation (`[resources]`):** Acquire Kleppmann monotonic `fencing_epoch` leases across `workspace_strategy = "none" | "in_place" | "git_worktree"` modes (`fenced_resource`, `lease_mode`, `lease_ttl_seconds`, `required_pools`) with heartbeat lease renewal during `turn-check`.
+- **Rolling 24-hour budget circuit breaker (`[budget]`):** Enforce `max_runs_per_day` and `max_cost_usd_per_day` from the append-only audit log; `spawn`, `claim`, and dispatching `tick` fail closed with `BudgetCircuitOpenError` and record `BUDGET_EXCEEDED`.
 
 ## Layout
 
@@ -94,29 +94,31 @@ local_guardrails_file = "agents/release-triage/guardrails.local.toml"
 max_draft_sentences = 4
 
 [loop]
-detector_command = ["bin/release-status", "--pending-json"]
-detector_mode = "nonempty_json" # "exit_code" | "nonempty_json"
+tick_command = ["bin/release-status", "--pending-json"]
+timeout_seconds = 30
+signal_mode = "nonempty_json"   # "exit_code" | "nonempty_json"
+signal_exit_codes = [10]
 on_signal = "dispatch"          # "notify" | "dispatch"
 dispatch_to = "role:release.executor"
-dispatch_kind = "task"
-dispatch_ttl_hops = 4
-dispatch_max_cost_usd = 0.50
 
 [bus]
-cell_id = "cell:workstation/release-triage"
-role = "release.executor"
-driver = "agent-harness"
+node_id = "workstation"
+capabilities = ["release.executor"]
+subscribes = ["role:release.executor"]
+emits_allowed = ["role:human.approver", "topic:release.done"]
+claim_lease_seconds = 300
+discovery_ttl_seconds = 600
 
 [resources]
-isolation = "git_worktree"      # "none" | "in_place" | "git_worktree"
-locks = ["tree:demo-repo"]
+workspace_strategy = "git_worktree" # "none" | "in_place" | "git_worktree"
+fenced_resource = "tree:demo-repo"
+lease_mode = "WRITE"
 lease_ttl_seconds = 900
-worktree_root = ".worktrees"
+required_pools = ["pool:sandbox:1"]
 
 [budget]
-max_daily_usd = 5.00
-max_turn_usd = 0.75
-on_exceed = "pause_agent"
+max_runs_per_day = 20
+max_cost_usd_per_day = 5.0
 ```
 
 ### Guardrails TOML Schema
@@ -133,11 +135,15 @@ Global options (before subcommand; `--json` is also accepted on subcommands):
 
 - `--workspace-root PATH`
 - `--agents-dir PATH` (default: `<workspace-root>/agents`)
-- `--sessions-file PATH` (default: `<agents-dir>/var/sessions.json`)
-- `--memory-bin PATH` (default: `AGENT_HARNESS_MEMORY_BIN`, `<workspace-root>/modules/ai-memory/bin/ai-memory`, sibling `../ai-memory/bin/ai-memory`, or `ai-memory` on `PATH`)
+- `--var-dir PATH` (default: `<agents-dir>/var`)
+- `--sessions-file PATH` (default: `<var-dir>/sessions.json`)
+- `--audit-file PATH` (default: `<var-dir>/audit.jsonl`)
+- `--memory-bin PATH` (default: `AI_MEMORY_BIN`, then `<workspace-root>/modules/ai-memory/bin/ai-memory`, sibling `../ai-memory/bin/ai-memory`, or `ai-memory` on `PATH`; absent binary degrades to warnings)
 - `--memory-dir PATH` (passed through to `ai-memory --memory-dir`)
 - `--memory-db PATH` (passed through to `ai-memory --db-path`)
-- `--bus-bin PATH` (default: `AGENT_HARNESS_BUS_BIN`, `<workspace-root>/modules/agent-bus/bin/agent-bus`, sibling `../agent-bus/bin/agent-bus`, or `agent-bus` on `PATH`)
+- `--bus-bin PATH` (default: `AGENT_BUS_BIN`, then `<workspace-root>/modules/agent-bus/bin/agent-bus`, sibling `../agent-bus/bin/agent-bus`, or `agent-bus` on `PATH`)
+- `--bus-db PATH` (passed through to `agent-bus --db`)
+- `--now ISO8601` (deterministic clock override)
 - `--json`
 
 Subcommands:

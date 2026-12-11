@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -70,7 +71,6 @@ def _find_peer_bin(name: str, env_var: str) -> Path | None:
 
 
 BUS_BIN = _find_peer_bin("agent-bus", "AGENT_BUS_BIN")
-AI_MEMORY_BIN = _find_peer_bin("ai-memory", "AI_MEMORY_BIN")
 
 
 def _make_v03_service(
@@ -419,8 +419,8 @@ on_signal = "dispatch"
 
     # M8: Real multi-binary E2E (bin/agent-harness <-> bin/agent-bus + real git worktree)
     def test_m8_real_multi_binary_git_worktree_e2e(self) -> None:
-        if BUS_BIN is None or AI_MEMORY_BIN is None:
-            self.skipTest("agent-bus/ai-memory binaries not installed; set AGENT_BUS_BIN & AI_MEMORY_BIN")
+        if BUS_BIN is None:
+            self.skipTest("agent-bus binary not installed; set AGENT_BUS_BIN or clone sibling agent-bus repo")
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             # Initialize a real git repository for git_worktree isolation proof
@@ -466,8 +466,6 @@ max_cost_usd_per_day = 1.0
             subprocess.run(["git", "commit", "-m", "init"], cwd=root, check=True, capture_output=True)
 
             bus_db = root / "bus.sqlite"
-            mem_dir = root / "mem"
-            mem_db = root / "mem.sqlite"
             t0 = "2026-12-09T18:00:00Z"
             t1 = "2026-12-09T18:01:00Z"
 
@@ -491,9 +489,8 @@ max_cost_usd_per_day = 1.0
             harness_base = [
                 str(HARNESS_BIN),
                 "--workspace-root", str(root),
-                "--memory-bin", str(AI_MEMORY_BIN),
-                "--memory-dir", str(mem_dir),
-                "--memory-db", str(mem_db),
+                # Hermetic: a missing ai-memory binary must degrade to warnings, never fail.
+                "--memory-bin", str(root / "nonexistent-ai-memory"),
                 "--bus-bin", str(BUS_BIN),
                 "--bus-db", str(bus_db),
             ]
@@ -567,6 +564,29 @@ max_cost_usd_per_day = 1.0
                 capture_output=True, text=True, check=True,
             )
             self.assertAlmostEqual(json.loads(r_audit.stdout)["total_cost_usd"], 0.02, places=6)
+
+    # Executable docs: the README example manifest must satisfy the strict registry.
+    def test_readme_example_manifest_validates_strictly(self) -> None:
+        readme = (MODULE_ROOT / "README.md").read_text(encoding="utf-8")
+        blocks = [b for b in re.findall(r"```toml\n(.*?)```", readme, re.DOTALL) if "[agent]" in b]
+        self.assertEqual(len(blocks), 1, "expected exactly one example agent manifest in README.md")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for rel in (
+                "agents/release-triage/PLAYBOOK.md",
+                "skills/release-notes/SKILL.md",
+                "docs/architecture.md",
+            ):
+                (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                (root / rel).write_text("# placeholder\n", encoding="utf-8")
+            (root / "services" / "api").mkdir(parents=True)
+            (root / "agents" / "release-triage" / "agent.toml").write_text(blocks[0], encoding="utf-8")
+            spec = TomlAgentRegistry(root / "agents", root).get_spec("release-triage")
+        self.assertEqual(spec.id, "release-triage")
+        self.assertEqual(spec.loop_on_signal, "dispatch")
+        self.assertEqual(spec.workspace_strategy, "git_worktree")
+        self.assertEqual(spec.budget_max_runs_per_day, 20)
+        self.assertEqual(spec.budget_max_cost_usd_per_day, 5.0)
 
 
 if __name__ == "__main__":
