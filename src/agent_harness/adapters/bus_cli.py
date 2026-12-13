@@ -1,4 +1,4 @@
-"""Subprocess CLI adapter implementing BusPort over modules/agent-bus/bin/agent-bus."""
+"""Subprocess CLI adapter implementing BusPort over the agent-bus CLI."""
 
 from __future__ import annotations
 

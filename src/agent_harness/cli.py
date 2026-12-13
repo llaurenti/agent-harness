@@ -320,7 +320,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--memory-bin",
         type=Path,
         default=None,
-        help="Path to ai-memory executable (default: <workspace-root>/modules/ai-memory/bin/ai-memory).",
+        help="Path to ai-memory executable (default: AI_MEMORY_BIN, sibling ai-memory/bin/ai-memory, or PATH).",
     )
     parser.add_argument(
         "--memory-dir",
@@ -338,7 +338,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--bus-bin",
         type=Path,
         default=None,
-        help="Path to agent-bus executable (default: <workspace-root>/modules/agent-bus/bin/agent-bus).",
+        help="Path to agent-bus executable (default: AGENT_BUS_BIN, sibling agent-bus/bin/agent-bus, or PATH).",
     )
     parser.add_argument(
         "--bus-db",
