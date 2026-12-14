@@ -1353,6 +1353,11 @@ class HarnessService:
         tool_calls: Sequence[str] = (),
         complete_claim: bool = True,
         session_id: str | None = None,
+        duration_ms: int = 0,
+        tokens_thinking: int = 0,
+        tokens_cache_read: int = 0,
+        thinking_summary: str = "",
+        thinking_uri: str = "",
     ) -> EmitResult:
         """Guardrail-check and emit a fenced causal envelope; nack & stop if fence is stale."""
         spec = self._registry.get_spec(agent_id)
@@ -1395,22 +1400,17 @@ class HarnessService:
                 f"(workspace_strategy={spec.workspace_strategy!r}) before emitting."
             )
 
+        scrubbed_thinking = self._guardrails.scrub_secrets(thinking_summary).strip()[:500] if thinking_summary else ""
         try:
             emitted = bus.publish(
-                from_actor=actor_id,
-                to=to,
-                kind=kind,
-                summary=summary,
-                parent_id=parent_id,
-                context_uris=tuple(context_uris),
-                fencing_resource=fencing_resource,
-                fencing_epoch=fencing_epoch,
-                driver=session.runtime if session else "bus",
-                model=model,
-                tokens_in=tokens_in,
-                tokens_out=tokens_out,
-                cost_usd=cost_usd,
-                tool_calls=tuple(tool_calls),
+                from_actor=actor_id, to=to, kind=kind, summary=summary,
+                parent_id=parent_id, context_uris=tuple(context_uris),
+                fencing_resource=fencing_resource, fencing_epoch=fencing_epoch,
+                driver=session.runtime if session else "bus", model=model,
+                tokens_in=tokens_in, tokens_out=tokens_out, cost_usd=cost_usd,
+                tool_calls=tuple(tool_calls), duration_ms=duration_ms,
+                tokens_thinking=tokens_thinking, tokens_cache_read=tokens_cache_read,
+                thinking_summary=scrubbed_thinking, thinking_uri=thinking_uri,
             )
         except StaleFenceOrClaimError as exc:
             if session is not None:
@@ -1435,7 +1435,7 @@ class HarnessService:
                 released = True
             self._sessions.save_session(self._clear_claim_fields(session, now_iso=now_iso))
 
-        self._record_audit(AuditEvent(timestamp=now_iso, agent_id=spec.id, action="emit", outcome="OK", detail=f"emitted={emitted.id} to={to} acked={acked_id or 'none'}", cost_usd=cost_usd, tokens_in=tokens_in, tokens_out=tokens_out, model=model))
+        self._record_audit(AuditEvent(timestamp=now_iso, agent_id=spec.id, action="emit", outcome="OK", duration_ms=duration_ms, detail=f"emitted={emitted.id} to={to} acked={acked_id or 'none'}", cost_usd=cost_usd, tokens_in=tokens_in, tokens_out=tokens_out, model=model, tokens_thinking=tokens_thinking, tokens_cache_read=tokens_cache_read, thinking_summary=scrubbed_thinking, thinking_uri=thinking_uri))
         return EmitResult(
             agent_id=spec.id,
             session_id=session.session_id if session else "",

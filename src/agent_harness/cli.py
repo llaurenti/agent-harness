@@ -492,6 +492,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_emit.add_argument("--cost-usd", type=float, default=0.0, help="Cost in USD for audit & trace telemetry.")
     p_emit.add_argument("--tokens-in", type=int, default=0, help="Input tokens.")
     p_emit.add_argument("--tokens-out", type=int, default=0, help="Output tokens.")
+    p_emit.add_argument("--duration-ms", type=int, default=0, help="Turn wall duration in ms.")
+    p_emit.add_argument("--thinking-tokens", type=int, default=0, help="Thinking tokens.")
+    p_emit.add_argument("--cache-read-tokens", type=int, default=0, help="Cache-read tokens.")
+    p_emit.add_argument("--thinking-summary", default="", help="Scrubbed thinking summary (<= 500 chars).")
+    p_emit.add_argument("--thinking-uri", default="", help="URI to thinking trace artifact.")
     p_emit.add_argument("--model", default="", help="Model name.")
     p_emit.add_argument("--tool", dest="tools", action="append", default=[], help="Tool call name (repeatable).")
     p_emit.add_argument("--no-ack", action="store_true", help="Keep claimed envelope and leases active after emit.")
@@ -919,7 +924,7 @@ def main(argv: list[str] | None = None) -> int:
                     parsed_uris.append((u, d))
                 else:
                     parsed_uris.append((raw_u, ""))
-            em = service.emit_on_bus(args.agent_id, to=args.to, kind=args.kind, summary=args.summary, context_uris=parsed_uris, cost_usd=args.cost_usd, tokens_in=args.tokens_in, tokens_out=args.tokens_out, model=args.model, tool_calls=args.tools, complete_claim=not args.no_ack, session_id=args.session_id)
+            em = service.emit_on_bus(args.agent_id, to=args.to, kind=args.kind, summary=args.summary, context_uris=parsed_uris, cost_usd=args.cost_usd, tokens_in=args.tokens_in, tokens_out=args.tokens_out, model=args.model, tool_calls=args.tools, complete_claim=not args.no_ack, session_id=args.session_id, duration_ms=args.duration_ms, tokens_thinking=args.thinking_tokens, tokens_cache_read=args.cache_read_tokens, thinking_summary=args.thinking_summary, thinking_uri=args.thinking_uri)
             if as_json:
                 print(json.dumps({"agent_id": em.agent_id, "session_id": em.session_id, "actor_id": em.actor_id, "envelope": _envelope_to_dict(em.envelope), "acked_envelope_id": em.acked_envelope_id, "released_leases": em.released_leases}, indent=2))
                 return 0

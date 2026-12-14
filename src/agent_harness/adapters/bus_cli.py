@@ -260,6 +260,11 @@ class AgentBusCliAdapter:
         tool_calls: tuple[str, ...] = (),
         ttl_hops: int | None = None,
         max_cost_usd: float = 0.0,
+        duration_ms: int = 0,
+        tokens_thinking: int = 0,
+        tokens_cache_read: int = 0,
+        thinking_summary: str = "",
+        thinking_uri: str = "",
     ) -> BusEnvelopeView:
         args = [
             "publish",
@@ -292,6 +297,16 @@ class AgentBusCliAdapter:
             args.extend(["--tokens-out", str(tokens_out)])
         if cost_usd:
             args.extend(["--cost-usd", f"{cost_usd:.6f}"])
+        if duration_ms:
+            args.extend(["--duration-ms", str(duration_ms)])
+        if tokens_thinking:
+            args.extend(["--thinking-tokens", str(tokens_thinking)])
+        if tokens_cache_read:
+            args.extend(["--cache-read-tokens", str(tokens_cache_read)])
+        if thinking_summary:
+            args.extend(["--thinking-summary", thinking_summary])
+        if thinking_uri:
+            args.extend(["--thinking-uri", thinking_uri])
         for tc in tool_calls:
             args.extend(["--tool", tc])
         data = self._run_json(args)

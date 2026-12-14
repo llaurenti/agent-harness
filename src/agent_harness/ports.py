@@ -211,6 +211,11 @@ class BusPort(Protocol):
         tool_calls: tuple[str, ...] = (),
         ttl_hops: int | None = None,
         max_cost_usd: float = 0.0,
+        duration_ms: int = 0,
+        tokens_thinking: int = 0,
+        tokens_cache_read: int = 0,
+        thinking_summary: str = "",
+        thinking_uri: str = "",
     ) -> BusEnvelopeView: ...
 
     def list_envelopes(

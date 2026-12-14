@@ -616,6 +616,64 @@ notify_to = "role:human.approver"
             server.shutdown()
             server.server_close()
 
+    def test_emit_forwards_duration_and_thinking_telemetry_to_audit_and_bus(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_manifest(
+                root,
+                "telemetry-bot",
+                """
+[sandbox]
+policy = "none"
+
+[bus]
+capabilities = ["telemetry.bot"]
+subscribes = ["role:telemetry.bot"]
+emits_allowed = ["role:human.approver"]
+""",
+            )
+            bus_db = root / "agents" / "var" / "bus.sqlite"
+            audit_file = root / "agents" / "var" / "audit.jsonl"
+            base = [
+                str(HARNESS_BIN), "--workspace-root", str(root),
+                "--sessions-file", str(root / "agents" / "var" / "sessions.json"),
+                "--audit-file", str(audit_file),
+                "--bus-bin", str(BUS_BIN), "--bus-db", str(bus_db),
+            ]
+            secret = "sk-ant-" + "1234567890abcdefghijklmnop"
+            proc = subprocess.run(
+                [
+                    *base, "--json", "emit", "telemetry-bot",
+                    "--to", "role:human.approver", "--kind", "result",
+                    "--summary", "All checks ok",
+                    "--model", "gemini-4-neon-medium",
+                    "--tokens-in", "1100", "--tokens-out", "250",
+                    "--duration-ms", "6789", "--thinking-tokens", "432",
+                    "--cache-read-tokens", "900",
+                    "--thinking-summary", f"3 steps leaked {secret}",
+                    "--thinking-uri", "file://var/artifacts/t-thinking.json#sha256=deadbeef",
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            bus_list = subprocess.run(
+                [str(BUS_BIN), "--db", str(bus_db), "--json", "list"],
+                capture_output=True, text=True, check=True,
+            )
+            tel = json.loads(bus_list.stdout)["envelopes"][-1]["telemetry"]
+            self.assertEqual(tel["duration_ms"], 6789)
+            self.assertEqual(tel["tokens_thinking"], 432)
+            self.assertEqual(tel["tokens_cache_read"], 900)
+            self.assertNotIn(secret, tel["thinking_summary"])
+            self.assertEqual(tel["thinking_uri"], "file://var/artifacts/t-thinking.json#sha256=deadbeef")
+
+            audit_rows = [json.loads(ln) for ln in audit_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(audit_rows[-1]["duration_ms"], 6789)
+            self.assertEqual(audit_rows[-1]["tokens_thinking"], 432)
+            self.assertEqual(audit_rows[-1]["tokens_cache_read"], 900)
+            self.assertNotIn(secret, audit_rows[-1]["thinking_summary"])
+            self.assertEqual(audit_rows[-1]["thinking_uri"], "file://var/artifacts/t-thinking.json#sha256=deadbeef")
+
 
 if __name__ == "__main__":
     unittest.main()

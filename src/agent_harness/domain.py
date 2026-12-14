@@ -666,6 +666,10 @@ class AuditEvent:
     tokens_in: int = 0
     tokens_out: int = 0
     model: str = ""
+    tokens_thinking: int = 0
+    tokens_cache_read: int = 0
+    thinking_summary: str = ""
+    thinking_uri: str = ""
     schema_version: int = 1
 
 

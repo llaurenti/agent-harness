@@ -35,6 +35,10 @@ class JsonlAuditLog:
             "tokens_in": event.tokens_in,
             "tokens_out": event.tokens_out,
             "model": event.model,
+            "tokens_thinking": event.tokens_thinking,
+            "tokens_cache_read": event.tokens_cache_read,
+            "thinking_summary": event.thinking_summary,
+            "thinking_uri": event.thinking_uri,
         }
         line = json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "\n"
         try:
@@ -102,6 +106,10 @@ class JsonlAuditLog:
                 tokens_in=int(data.get("tokens_in", 0) or 0),
                 tokens_out=int(data.get("tokens_out", 0) or 0),
                 model=str(data.get("model", "") or ""),
+                tokens_thinking=int(data.get("tokens_thinking", 0) or 0),
+                tokens_cache_read=int(data.get("tokens_cache_read", 0) or 0),
+                thinking_summary=str(data.get("thinking_summary", "") or ""),
+                thinking_uri=str(data.get("thinking_uri", "") or ""),
             )
             if agent_id is None or ev.agent_id == agent_id:
                 events.append(ev)

@@ -528,8 +528,14 @@ class FakeBus:
         tool_calls: tuple[str, ...] = (),
         ttl_hops: int | None = None,
         max_cost_usd: float = 0.0,
+        duration_ms: int = 0,
+        tokens_thinking: int = 0,
+        tokens_cache_read: int = 0,
+        thinking_summary: str = "",
+        thinking_uri: str = "",
     ) -> BusEnvelopeView:
         del driver, model, tokens_in, tokens_out, cost_usd, tool_calls, max_cost_usd
+        del duration_ms, tokens_thinking, tokens_cache_read, thinking_summary, thinking_uri
         if self.publish_error is not None:
             raise self.publish_error
         self._seq += 1
