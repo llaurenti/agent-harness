@@ -50,6 +50,7 @@ def _dict_to_envelope(raw: dict[str, Any]) -> BusEnvelopeView:
         claim_expires_at=str(raw["claim_expires_at"]) if raw.get("claim_expires_at") is not None else None,
         fencing_resource=str(raw.get("fencing_resource") or ""),
         fencing_epoch=epoch,
+        claimed_by=str(raw["claimed_by"]) if raw.get("claimed_by") is not None else None,
     )
 
 
@@ -179,10 +180,13 @@ class AgentBusCliAdapter:
         actor_id: str,
         capabilities: tuple[str, ...],
         lease_seconds: int,
+        envelope_id: str | None = None,
     ) -> BusEnvelopeView | None:
         args = ["claim", "--actor", actor_id, "--lease-seconds", str(lease_seconds)]
         for cap in capabilities:
             args.extend(["--role", cap])
+        if envelope_id:
+            args.extend(["--id", envelope_id])
         data = self._run_json(args)
         raw_env = data.get("envelope")
         if raw_env is None:
@@ -254,6 +258,8 @@ class AgentBusCliAdapter:
         tokens_out: int = 0,
         cost_usd: float = 0.0,
         tool_calls: tuple[str, ...] = (),
+        ttl_hops: int | None = None,
+        max_cost_usd: float = 0.0,
     ) -> BusEnvelopeView:
         args = [
             "publish",
@@ -268,6 +274,10 @@ class AgentBusCliAdapter:
         ]
         if parent_id:
             args.extend(["--parent", parent_id])
+        if ttl_hops is not None:
+            args.extend(["--ttl-hops", str(ttl_hops)])
+        if max_cost_usd > 0.0:
+            args.extend(["--max-cost", f"{max_cost_usd:.6f}"])
         for uri, sha in context_uris:
             args.extend(["--uri", f"{uri}#sha256={sha}" if sha else uri])
         if fencing_resource and fencing_epoch is not None:
@@ -289,6 +299,24 @@ class AgentBusCliAdapter:
         if not isinstance(raw_env, dict):
             raise HarnessError("agent-bus publish response missing 'envelope'.")
         return _dict_to_envelope(raw_env)
+
+    def list_envelopes(
+        self,
+        *,
+        status: str | None = None,
+        to: str | None = None,
+        limit: int = 50,
+    ) -> list[BusEnvelopeView]:
+        args = ["list", "--limit", str(limit)]
+        if status:
+            args.extend(["--status", status])
+        if to:
+            args.extend(["--to", to])
+        data = self._run_json(args)
+        raw_list = data.get("envelopes")
+        if not isinstance(raw_list, list):
+            raise HarnessError("agent-bus list response missing 'envelopes' list.")
+        return [_dict_to_envelope(item) for item in raw_list if isinstance(item, dict)]
 
     def acquire_lease(
         self,

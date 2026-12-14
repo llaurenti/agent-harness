@@ -27,7 +27,9 @@ _ALLOWED_TABLE_KEYS: dict[str, frozenset[str]] = {
     "instructions": frozenset(
         {"playbook", "skills", "context_files", "status_command", "status_timeout_seconds"}
     ),
-    "memory": frozenset({"namespace", "tags", "recall_query", "recall_limit"}),
+    "memory": frozenset(
+        {"namespace", "tags", "recall_query", "recall_limit", "read_scopes", "write_scopes", "rag_enabled"}
+    ),
     "sandbox": frozenset({"policy", "project_dir", "justification"}),
     "safety": frozenset(
         {"approval_gates", "guardrails_file", "local_guardrails_file", "max_draft_sentences"}
@@ -39,8 +41,10 @@ _ALLOWED_TABLE_KEYS: dict[str, frozenset[str]] = {
             "signal_mode",
             "signal_exit_codes",
             "on_signal",
-            "remind_in",
+            "notify_to",
             "dispatch_to",
+            "dispatch_ttl_hops",
+            "dispatch_max_cost_usd",
         }
     ),
     "bus": frozenset(
@@ -336,132 +340,51 @@ class TomlAgentRegistry:
             id=agent_id,
             name=_expect_str(agent_tbl, "name", section="agent", path=path, required=True),
             role=_expect_str(agent_tbl, "role", section="agent", path=path, required=True),
-            playbook=_expect_str(
-                inst_tbl, "playbook", section="instructions", path=path, required=True
-            ),
-            model_tier=_expect_str(
-                agent_tbl, "model_tier", section="agent", path=path, default="flash"
-            ),
-            pin_conversation=_expect_bool(
-                agent_tbl, "pin_conversation", section="agent", path=path, default=False
-            ),
+            playbook=_expect_str(inst_tbl, "playbook", section="instructions", path=path, required=True),
+            model_tier=_expect_str(agent_tbl, "model_tier", section="agent", path=path, default="flash"),
+            pin_conversation=_expect_bool(agent_tbl, "pin_conversation", section="agent", path=path, default=False),
             tags=_expect_str_list(agent_tbl, "tags", section="agent", path=path),
             skills=_expect_str_list(inst_tbl, "skills", section="instructions", path=path),
-            context_files=_expect_str_list(
-                inst_tbl, "context_files", section="instructions", path=path
-            ),
-            status_command=_expect_str_list(
-                inst_tbl, "status_command", section="instructions", path=path
-            ),
-            status_timeout_seconds=_expect_int(
-                inst_tbl,
-                "status_timeout_seconds",
-                section="instructions",
-                path=path,
-                default=10,
-            ),
-            memory_namespace=_expect_str(
-                mem_tbl, "namespace", section="memory", path=path, default=agent_id
-            ),
+            context_files=_expect_str_list(inst_tbl, "context_files", section="instructions", path=path),
+            status_command=_expect_str_list(inst_tbl, "status_command", section="instructions", path=path),
+            status_timeout_seconds=_expect_int(inst_tbl, "status_timeout_seconds", section="instructions", path=path, default=10),
+            memory_namespace=_expect_str(mem_tbl, "namespace", section="memory", path=path, default=agent_id),
             memory_tags=_expect_str_list(mem_tbl, "tags", section="memory", path=path),
-            memory_recall_query=_expect_str(
-                mem_tbl, "recall_query", section="memory", path=path, default=""
-            ),
-            memory_recall_limit=_expect_int(
-                mem_tbl, "recall_limit", section="memory", path=path, default=3
-            ),
+            memory_recall_query=_expect_str(mem_tbl, "recall_query", section="memory", path=path, default=""),
+            memory_recall_limit=_expect_int(mem_tbl, "recall_limit", section="memory", path=path, default=3),
+            memory_read_scopes=_expect_str_list(mem_tbl, "read_scopes", section="memory", path=path),
+            memory_write_scopes=_expect_str_list(mem_tbl, "write_scopes", section="memory", path=path),
+            memory_rag_enabled=_expect_bool(mem_tbl, "rag_enabled", section="memory", path=path, default=False),
             sandbox_policy=cast(SandboxPolicy, policy_raw),
-            sandbox_project_dir=_expect_str(
-                sbx_tbl, "project_dir", section="sandbox", path=path, default=""
-            ),
-            sandbox_justification=_expect_str(
-                sbx_tbl, "justification", section="sandbox", path=path, default=""
-            ),
-            approval_gates=_expect_str_list(
-                safe_tbl, "approval_gates", section="safety", path=path
-            ),
-            guardrails_file=_expect_optional_str(
-                safe_tbl, "guardrails_file", section="safety", path=path
-            ),
-            local_guardrails_file=_expect_optional_str(
-                safe_tbl, "local_guardrails_file", section="safety", path=path
-            ),
-            max_draft_sentences=_expect_optional_int(
-                safe_tbl, "max_draft_sentences", section="safety", path=path
-            ),
-            loop_tick_command=_expect_str_list(
-                loop_tbl, "tick_command", section="loop", path=path
-            ),
-            loop_timeout_seconds=_expect_int(
-                loop_tbl, "timeout_seconds", section="loop", path=path, default=30
-            ),
-            loop_signal_mode=cast(
-                LoopSignalMode,
-                _expect_str(
-                    loop_tbl, "signal_mode", section="loop", path=path, default="exit_code"
-                ),
-            ),
-            loop_signal_exit_codes=_expect_int_list(
-                loop_tbl, "signal_exit_codes", section="loop", path=path, default=(10,)
-            ),
-            loop_on_signal=cast(
-                LoopOnSignal,
-                _expect_str(
-                    loop_tbl, "on_signal", section="loop", path=path, default="notify"
-                ),
-            ),
-            loop_remind_in=_expect_str(
-                loop_tbl, "remind_in", section="loop", path=path, default="0m"
-            ),
+            sandbox_project_dir=_expect_str(sbx_tbl, "project_dir", section="sandbox", path=path, default=""),
+            sandbox_justification=_expect_str(sbx_tbl, "justification", section="sandbox", path=path, default=""),
+            approval_gates=_expect_str_list(safe_tbl, "approval_gates", section="safety", path=path),
+            guardrails_file=_expect_optional_str(safe_tbl, "guardrails_file", section="safety", path=path),
+            local_guardrails_file=_expect_optional_str(safe_tbl, "local_guardrails_file", section="safety", path=path),
+            max_draft_sentences=_expect_optional_int(safe_tbl, "max_draft_sentences", section="safety", path=path),
+            loop_tick_command=_expect_str_list(loop_tbl, "tick_command", section="loop", path=path),
+            loop_timeout_seconds=_expect_int(loop_tbl, "timeout_seconds", section="loop", path=path, default=30),
+            loop_signal_mode=cast(LoopSignalMode, _expect_str(loop_tbl, "signal_mode", section="loop", path=path, default="exit_code")),
+            loop_signal_exit_codes=_expect_int_list(loop_tbl, "signal_exit_codes", section="loop", path=path, default=(10,)),
+            loop_on_signal=cast(LoopOnSignal, _expect_str(loop_tbl, "on_signal", section="loop", path=path, default="notify")),
+            loop_notify_to=_expect_str(loop_tbl, "notify_to", section="loop", path=path, default="role:human.approver"),
             manifest_path=str(path),
-            loop_dispatch_to=_expect_str(
-                loop_tbl, "dispatch_to", section="loop", path=path, default=""
-            ),
-            bus_node_id=_expect_str(
-                bus_tbl, "node_id", section="bus", path=path, default="workstation"
-            ),
-            bus_capabilities=_expect_str_list(
-                bus_tbl, "capabilities", section="bus", path=path
-            ),
-            bus_subscribes=_expect_str_list(
-                bus_tbl, "subscribes", section="bus", path=path
-            ),
-            bus_emits_allowed=_expect_str_list(
-                bus_tbl, "emits_allowed", section="bus", path=path
-            ),
-            bus_claim_lease_seconds=_expect_int(
-                bus_tbl, "claim_lease_seconds", section="bus", path=path, default=300
-            ),
-            bus_discovery_ttl_seconds=_expect_int(
-                bus_tbl, "discovery_ttl_seconds", section="bus", path=path, default=600
-            ),
-            workspace_strategy=cast(
-                WorkspaceStrategy,
-                _expect_str(
-                    res_tbl, "workspace_strategy", section="resources", path=path, default="none"
-                ),
-            ),
-            fenced_resource=_expect_str(
-                res_tbl, "fenced_resource", section="resources", path=path, default=""
-            ),
-            lease_mode=cast(
-                ResourceLeaseMode,
-                _expect_str(
-                    res_tbl, "lease_mode", section="resources", path=path, default="WRITE"
-                ),
-            ),
-            lease_ttl_seconds=_expect_int(
-                res_tbl, "lease_ttl_seconds", section="resources", path=path, default=900
-            ),
-            required_pools=_expect_str_list(
-                res_tbl, "required_pools", section="resources", path=path
-            ),
-            budget_max_runs_per_day=_expect_optional_int(
-                bud_tbl, "max_runs_per_day", section="budget", path=path
-            ),
-            budget_max_cost_usd_per_day=_expect_optional_float(
-                bud_tbl, "max_cost_usd_per_day", section="budget", path=path
-            ),
+            loop_dispatch_to=_expect_str(loop_tbl, "dispatch_to", section="loop", path=path, default=""),
+            loop_dispatch_ttl_hops=_expect_optional_int(loop_tbl, "dispatch_ttl_hops", section="loop", path=path),
+            loop_dispatch_max_cost_usd=_expect_optional_float(loop_tbl, "dispatch_max_cost_usd", section="loop", path=path),
+            bus_node_id=_expect_str(bus_tbl, "node_id", section="bus", path=path, default="workstation"),
+            bus_capabilities=_expect_str_list(bus_tbl, "capabilities", section="bus", path=path),
+            bus_subscribes=_expect_str_list(bus_tbl, "subscribes", section="bus", path=path),
+            bus_emits_allowed=_expect_str_list(bus_tbl, "emits_allowed", section="bus", path=path),
+            bus_claim_lease_seconds=_expect_int(bus_tbl, "claim_lease_seconds", section="bus", path=path, default=300),
+            bus_discovery_ttl_seconds=_expect_int(bus_tbl, "discovery_ttl_seconds", section="bus", path=path, default=600),
+            workspace_strategy=cast(WorkspaceStrategy, _expect_str(res_tbl, "workspace_strategy", section="resources", path=path, default="none")),
+            fenced_resource=_expect_str(res_tbl, "fenced_resource", section="resources", path=path, default=""),
+            lease_mode=cast(ResourceLeaseMode, _expect_str(res_tbl, "lease_mode", section="resources", path=path, default="WRITE")),
+            lease_ttl_seconds=_expect_int(res_tbl, "lease_ttl_seconds", section="resources", path=path, default=900),
+            required_pools=_expect_str_list(res_tbl, "required_pools", section="resources", path=path),
+            budget_max_runs_per_day=_expect_optional_int(bud_tbl, "max_runs_per_day", section="budget", path=path),
+            budget_max_cost_usd_per_day=_expect_optional_float(bud_tbl, "max_cost_usd_per_day", section="budget", path=path),
         )
         spec.validate(self._workspace_root)
         if AGENT_ID_RE.fullmatch(spec.id) and spec.id != expected_dir_name:

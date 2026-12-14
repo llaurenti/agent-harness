@@ -16,8 +16,9 @@ from agent_harness.adapters.audit_jsonl import JsonlAuditLog
 from agent_harness.adapters.bus_cli import AgentBusCliAdapter
 from agent_harness.adapters.command_runner import SubprocessCommandRunner
 from agent_harness.adapters.guardrails_regex import RegexGuardrails
+from agent_harness.adapters.human_driver import HumanDriverAdapter
 from agent_harness.adapters.kill_switch_file import FileKillSwitchStore
-from agent_harness.adapters.memory_cli import AiMemoryCliAdapter
+from agent_harness.adapters.memory_cli import AgentMemoryCliAdapter
 from agent_harness.adapters.registry_toml import TomlAgentRegistry
 from agent_harness.adapters.runtime_antigravity import AntigravityRuntimeAdapter
 from agent_harness.adapters.runtime_prompt import PromptRuntimeAdapter
@@ -123,6 +124,9 @@ def _spec_to_dict(spec: AgentSpec) -> dict[str, Any]:
         "memory_tags": list(spec.memory_tags),
         "memory_recall_query": spec.memory_recall_query,
         "memory_recall_limit": spec.memory_recall_limit,
+        "memory_read_scopes": list(spec.memory_read_scopes),
+        "memory_write_scopes": list(spec.memory_write_scopes),
+        "memory_rag_enabled": spec.memory_rag_enabled,
         "sandbox_policy": spec.sandbox_policy,
         "sandbox_project_dir": spec.sandbox_project_dir,
         "sandbox_justification": spec.sandbox_justification,
@@ -135,8 +139,10 @@ def _spec_to_dict(spec: AgentSpec) -> dict[str, Any]:
         "loop_signal_mode": spec.loop_signal_mode,
         "loop_signal_exit_codes": list(spec.loop_signal_exit_codes),
         "loop_on_signal": spec.loop_on_signal,
-        "loop_remind_in": spec.loop_remind_in,
+        "loop_notify_to": spec.loop_notify_to,
         "loop_dispatch_to": spec.loop_dispatch_to,
+        "loop_dispatch_ttl_hops": spec.loop_dispatch_ttl_hops,
+        "loop_dispatch_max_cost_usd": spec.loop_dispatch_max_cost_usd,
         "bus_node_id": spec.bus_node_id,
         "bus_capabilities": list(spec.bus_capabilities),
         "bus_subscribes": list(spec.bus_subscribes),
@@ -316,24 +322,9 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Path to append-only audit.jsonl (default: <var-dir>/audit.jsonl).",
     )
-    parser.add_argument(
-        "--memory-bin",
-        type=Path,
-        default=None,
-        help="Path to ai-memory executable (default: AI_MEMORY_BIN, sibling ai-memory/bin/ai-memory, or PATH).",
-    )
-    parser.add_argument(
-        "--memory-dir",
-        type=Path,
-        default=None,
-        help="Optional passthrough to ai-memory --memory-dir.",
-    )
-    parser.add_argument(
-        "--memory-db",
-        type=Path,
-        default=None,
-        help="Optional passthrough to ai-memory --db-path.",
-    )
+    parser.add_argument("--memory-bin", type=Path, default=None, help="Path to agent-memory executable (default: AGENT_MEMORY_BIN, sibling agent-memory/bin/agent-memory, or PATH).")
+    parser.add_argument("--memory-vault", type=Path, default=None, help="Optional passthrough to agent-memory --vault.")
+    parser.add_argument("--memory-index", type=Path, default=None, help="Optional passthrough to agent-memory --index.")
     parser.add_argument(
         "--bus-bin",
         type=Path,
@@ -507,7 +498,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_emit.add_argument("--session-id", default=None, help="Optional explicit session ID.")
     _add_subcommand_json_flag(p_emit)
 
-    # fail-claim
     p_fc = sub.add_parser("fail-claim", help="Explicitly nack an active claim and release workspace/pool leases.")
     p_fc.add_argument("agent_id", help="Target agent identifier.")
     p_fc.add_argument("--reason", default="", help="Failure reason.")
@@ -516,67 +506,64 @@ def build_parser() -> argparse.ArgumentParser:
     p_fc.add_argument("--session-id", default=None, help="Optional explicit session ID.")
     _add_subcommand_json_flag(p_fc)
 
+    p_pw = sub.add_parser("prune-worktree", help="Safely remove an emitted git worktree after claim/lease release.")
+    p_pw.add_argument("agent_id", help="Target agent identifier.")
+    p_pw.add_argument("--session", dest="session_id", default=None, help="Optional explicit session ID.")
+    p_pw.add_argument("--delete-branch", action="store_true", help="Delete the associated mesh/* branch.")
+    _add_subcommand_json_flag(p_pw)
+
+    p_human = sub.add_parser("human", help="Human-in-the-loop inbox, idempotent delivery, and approval decisions.")
+    human_sub = p_human.add_subparsers(dest="human_cmd", required=True)
+    p_hi = human_sub.add_parser("inbox", help="List ready approval/notification envelopes.")
+    p_hi.add_argument("--role", default="human.approver", help="Target role capability (default: human.approver).")
+    p_hi.add_argument("--limit", type=int, default=50, help="Max envelopes (default: 50).")
+    _add_subcommand_json_flag(p_hi)
+
+    p_hd = human_sub.add_parser("deliver", help="Idempotently deliver pending human inbox alerts.")
+    p_hd.add_argument("--role", default="human.approver", help="Target role capability (default: human.approver).")
+    p_hd.add_argument("--backend", choices=("outbox", "ntfy"), default="outbox", help="Delivery backend.")
+    p_hd.add_argument("--ntfy-url", default="", help="ntfy topic URL when --backend ntfy.")
+    p_hd.add_argument("--limit", type=int, default=50, help="Max envelopes (default: 50).")
+    _add_subcommand_json_flag(p_hd)
+
+    p_hdec = human_sub.add_parser("decide", help="Claim target envelope, publish approval_ack, and ack original.")
+    p_hdec.add_argument("envelope_id", help="Target envelope ID.")
+    p_hdec.add_argument("--actor", required=True, help="Human actor ID (human:<id>).")
+    p_hdec.add_argument("--decision", required=True, choices=("approved", "rejected"), help="Approval decision.")
+    p_hdec.add_argument("--note", required=True, help="Decision rationale.")
+    p_hdec.add_argument("--to", default=None, help="Optional reply destination override.")
+    p_hdec.add_argument("--role", default="human.approver", help="Fallback role capability.")
+    _add_subcommand_json_flag(p_hdec)
+
     return parser
 
 
-def _build_service(args: argparse.Namespace) -> HarnessService:
-    workspace_root = (
-        args.workspace_root.expanduser().resolve()
-        if args.workspace_root is not None
-        else _default_workspace_root()
-    )
-    agents_dir = (
-        args.agents_dir.expanduser().resolve()
-        if args.agents_dir is not None
-        else workspace_root / "agents"
-    )
-    var_dir = (
-        args.var_dir.expanduser().resolve()
-        if args.var_dir is not None
-        else agents_dir / "var"
-    )
-    sessions_file = (
-        args.sessions_file.expanduser().resolve()
-        if args.sessions_file is not None
-        else var_dir / "sessions.json"
-    )
-    audit_file = (
-        args.audit_file.expanduser().resolve()
-        if args.audit_file is not None
-        else var_dir / "audit.jsonl"
-    )
-    memory_bin = _resolve_peer_binary(
-        args.memory_bin,
-        env_var="AI_MEMORY_BIN",
-        workspace_root=workspace_root,
-        tool_name="ai-memory",
-    )
-    memory_dir = args.memory_dir.expanduser().resolve() if args.memory_dir is not None else None
-    memory_db = args.memory_db.expanduser().resolve() if args.memory_db is not None else None
-    bus_bin = _resolve_peer_binary(
-        args.bus_bin,
-        env_var="AGENT_BUS_BIN",
-        workspace_root=workspace_root,
-        tool_name="agent-bus",
-    )
+def _resolve_paths(args: argparse.Namespace) -> tuple[Path, Path, Path, Path, Path]:
+    ws = args.workspace_root.expanduser().resolve() if args.workspace_root is not None else _default_workspace_root()
+    agents_dir = args.agents_dir.expanduser().resolve() if args.agents_dir is not None else ws / "agents"
+    var_dir = args.var_dir.expanduser().resolve() if args.var_dir is not None else agents_dir / "var"
+    sessions_file = args.sessions_file.expanduser().resolve() if args.sessions_file is not None else var_dir / "sessions.json"
+    audit_file = args.audit_file.expanduser().resolve() if args.audit_file is not None else var_dir / "audit.jsonl"
+    return ws, agents_dir, var_dir, sessions_file, audit_file
+
+
+def _build_service(args: argparse.Namespace) -> tuple[HarnessService, Path, _SystemClock]:
+    workspace_root, agents_dir, var_dir, sessions_file, audit_file = _resolve_paths(args)
+    memory_bin = _resolve_peer_binary(args.memory_bin, env_var="AGENT_MEMORY_BIN", workspace_root=workspace_root, tool_name="agent-memory")
+    memory_vault = args.memory_vault.expanduser().resolve() if args.memory_vault is not None else None
+    memory_index = args.memory_index.expanduser().resolve() if args.memory_index is not None else None
+    bus_bin = _resolve_peer_binary(args.bus_bin, env_var="AGENT_BUS_BIN", workspace_root=workspace_root, tool_name="agent-bus")
     bus_db = args.bus_db.expanduser().resolve() if args.bus_db is not None else None
     clock = _SystemClock(_parse_iso_override(args.now))
     now_cb = (lambda: format_utc_iso(clock.now())) if args.now else None
 
     runner = SubprocessCommandRunner()
-    return HarnessService(
+    svc = HarnessService(
         workspace_root=workspace_root,
         registry=TomlAgentRegistry(agents_dir=agents_dir, workspace_root=workspace_root),
         sessions=SessionJsonStore(path=sessions_file),
-        runtimes={
-            "antigravity": AntigravityRuntimeAdapter(),
-            "prompt": PromptRuntimeAdapter(),
-        },
-        memory=AiMemoryCliAdapter(
-            binary=memory_bin,
-            memory_dir=memory_dir,
-            db_path=memory_db,
-        ),
+        runtimes={"antigravity": AntigravityRuntimeAdapter(), "prompt": PromptRuntimeAdapter()},
+        memory=AgentMemoryCliAdapter(binary=memory_bin, vault_path=memory_vault, index_path=memory_index),
         sandbox=SandboxCliAdapter(runner=runner),
         guardrails=RegexGuardrails(),
         command_runner=runner,
@@ -585,15 +572,11 @@ def _build_service(args: argparse.Namespace) -> HarnessService:
         default_runtime="antigravity",
         kill_switch=FileKillSwitchStore(var_dir=var_dir),
         audit_log=JsonlAuditLog(path=audit_file),
-        bus=AgentBusCliAdapter(
-            binary=bus_bin,
-            db_path=bus_db,
-            now_provider=now_cb,
-            runner=runner,
-            workspace_root=workspace_root,
-        ),
+        bus=AgentBusCliAdapter(binary=bus_bin, db_path=bus_db, now_provider=now_cb, runner=runner, workspace_root=workspace_root),
+        human_notifier=HumanDriverAdapter(outbox_path=var_dir / "human-outbox.jsonl", clock=clock),
         var_dir=var_dir,
     )
+    return svc, var_dir, clock
 
 
 def _read_task_note(task: str | None, task_file: Path | None) -> str | None:
@@ -613,7 +596,7 @@ def main(argv: list[str] | None = None) -> int:
     as_json = bool(args.as_json or getattr(args, "sub_as_json", False))
 
     try:
-        service = _build_service(args)
+        service, var_dir, clock = _build_service(args)
 
         if args.command == "list":
             specs = service.list_agents()
@@ -753,32 +736,13 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "checkpoint":
             next_items = [item for group in args.next_actions for item in group]
-            result = service.checkpoint(
-                args.agent_id,
-                summary=args.summary,
-                next_actions=next_items,
-                session_id=args.session_id,
-            )
+            result = service.checkpoint(args.agent_id, summary=args.summary, next_actions=next_items, session_id=args.session_id)
             if as_json:
-                print(
-                    json.dumps(
-                        {
-                            "agent_id": result.agent_id,
-                            "handoff_id": result.handoff_id,
-                            "checkpoint_at": result.checkpoint_at,
-                            "session_id": result.session_id,
-                            "scrubbed": result.scrubbed,
-                        },
-                        indent=2,
-                    )
-                )
+                print(json.dumps({"agent_id": result.agent_id, "handoff_id": result.handoff_id, "checkpoint_at": result.checkpoint_at, "session_id": result.session_id, "scrubbed": result.scrubbed}, indent=2))
                 return 0
             scrub_note = " (secrets scrubbed)" if result.scrubbed else ""
             sess_note = f", session={result.session_id}" if result.session_id else ""
-            print(
-                f"Saved checkpoint {result.handoff_id} "
-                f"(agent={result.agent_id}{sess_note}){scrub_note}"
-            )
+            print(f"Saved checkpoint {result.handoff_id} (agent={result.agent_id}{sess_note}){scrub_note}")
             return 0
 
         if args.command == "guard":
@@ -942,26 +906,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "turn-check":
             hb = service.heartbeat_turn(args.agent_id, session_id=args.session_id)
             if as_json:
-                print(
-                    json.dumps(
-                        {
-                            "agent_id": hb.agent_id,
-                            "session_id": hb.session_id,
-                            "actor_id": hb.actor_id,
-                            "discovery_expires_at": hb.discovery_expires_at,
-                            "claim_expires_at": hb.claim_expires_at,
-                            "lease_expires_at": hb.lease_expires_at,
-                            "fencing_epoch": hb.fencing_epoch,
-                        },
-                        indent=2,
-                    )
-                )
+                print(json.dumps({"agent_id": hb.agent_id, "session_id": hb.session_id, "actor_id": hb.actor_id, "discovery_expires_at": hb.discovery_expires_at, "claim_expires_at": hb.claim_expires_at, "lease_expires_at": hb.lease_expires_at, "fencing_epoch": hb.fencing_epoch}, indent=2))
                 return 0
-            print(
-                f"Turn OK {hb.actor_id} (session={hb.session_id}, "
-                f"claim_exp={hb.claim_expires_at or 'none'}, lease_exp={hb.lease_expires_at or 'none'}, "
-                f"epoch={hb.fencing_epoch})"
-            )
+            print(f"Turn OK {hb.actor_id} (session={hb.session_id}, claim_exp={hb.claim_expires_at or 'none'}, lease_exp={hb.lease_expires_at or 'none'}, epoch={hb.fencing_epoch})")
             return 0
 
         if args.command == "emit":
@@ -972,54 +919,58 @@ def main(argv: list[str] | None = None) -> int:
                     parsed_uris.append((u, d))
                 else:
                     parsed_uris.append((raw_u, ""))
-            em = service.emit_on_bus(
-                args.agent_id,
-                to=args.to,
-                kind=args.kind,
-                summary=args.summary,
-                context_uris=parsed_uris,
-                cost_usd=args.cost_usd,
-                tokens_in=args.tokens_in,
-                tokens_out=args.tokens_out,
-                model=args.model,
-                tool_calls=args.tools,
-                complete_claim=not args.no_ack,
-                session_id=args.session_id,
-            )
+            em = service.emit_on_bus(args.agent_id, to=args.to, kind=args.kind, summary=args.summary, context_uris=parsed_uris, cost_usd=args.cost_usd, tokens_in=args.tokens_in, tokens_out=args.tokens_out, model=args.model, tool_calls=args.tools, complete_claim=not args.no_ack, session_id=args.session_id)
             if as_json:
-                print(
-                    json.dumps(
-                        {
-                            "agent_id": em.agent_id,
-                            "session_id": em.session_id,
-                            "actor_id": em.actor_id,
-                            "envelope": _envelope_to_dict(em.envelope),
-                            "acked_envelope_id": em.acked_envelope_id,
-                            "released_leases": em.released_leases,
-                        },
-                        indent=2,
-                    )
-                )
+                print(json.dumps({"agent_id": em.agent_id, "session_id": em.session_id, "actor_id": em.actor_id, "envelope": _envelope_to_dict(em.envelope), "acked_envelope_id": em.acked_envelope_id, "released_leases": em.released_leases}, indent=2))
                 return 0
-            print(
-                f"Emitted {em.envelope.id} -> {em.envelope.to} "
-                f"(acked={em.acked_envelope_id or 'none'}, released_leases={em.released_leases})"
-            )
+            print(f"Emitted {em.envelope.id} -> {em.envelope.to} (acked={em.acked_envelope_id or 'none'}, released_leases={em.released_leases})")
             return 0
 
         if args.command == "fail-claim":
-            rec = service.fail_claim(
-                args.agent_id,
-                reason=args.reason,
-                requeue=not args.no_requeue,
-                remove_worktree=args.remove_worktree,
-                session_id=args.session_id,
-            )
+            rec = service.fail_claim(args.agent_id, reason=args.reason, requeue=not args.no_requeue, remove_worktree=args.remove_worktree, session_id=args.session_id)
             if as_json:
                 print(json.dumps({"session": _session_to_dict(rec)}, indent=2))
                 return 0
             print(f"Failed claim and released leases for {rec.agent_id} (session={rec.session_id})")
             return 0
+
+        if args.command == "prune-worktree":
+            pruned = service.prune_worktree(args.agent_id, session_id=args.session_id, delete_branch=args.delete_branch)
+            if as_json:
+                print(json.dumps({"agent_id": pruned.agent_id, "session_id": pruned.session_id, "worktree_path": pruned.worktree_path, "worktree_branch": pruned.worktree_branch, "branch_deleted": pruned.branch_deleted}, indent=2))
+                return 0
+            print(f"Pruned worktree {pruned.worktree_path} (session={pruned.session_id}, branch_deleted={pruned.branch_deleted})")
+            return 0
+
+        if args.command == "human":
+            if args.human_cmd == "inbox":
+                envs = service.human_inbox(role=args.role, limit=args.limit)
+                if as_json:
+                    print(json.dumps({"envelopes": [_envelope_to_dict(e) for e in envs]}, indent=2))
+                    return 0
+                if not envs:
+                    print("Human inbox is empty.")
+                    return 0
+                for e in envs:
+                    print(f"- {e.id} [{e.kind}] from={e.from_actor} to={e.to}: {e.payload_summary}")
+                return 0
+            if args.human_cmd == "deliver":
+                notifier = HumanDriverAdapter(outbox_path=var_dir / "human-outbox.jsonl", clock=clock, backend=args.backend, ntfy_url=args.ntfy_url)
+                recs = service.human_deliver(role=args.role, limit=args.limit, notifier=notifier)
+                if as_json:
+                    print(json.dumps({"deliveries": [{"idempotency_key": r.idempotency_key, "title": r.title, "backend": r.backend, "delivered_at": r.delivered_at, "duplicate": r.duplicate} for r in recs]}, indent=2))
+                    return 0
+                for r in recs:
+                    dup_tag = " (duplicate skipped)" if r.duplicate else ""
+                    print(f"- [{r.backend}] {r.idempotency_key}{dup_tag}: {r.title}")
+                return 0
+            if args.human_cmd == "decide":
+                dec = service.human_decide(args.envelope_id, actor=args.actor, decision=args.decision, note=args.note, to=args.to, role=args.role)
+                if as_json:
+                    print(json.dumps({"envelope_id": dec.envelope_id, "ack_envelope_id": dec.ack_envelope_id, "actor_id": dec.actor_id, "decision": dec.decision, "to": dec.to, "note": dec.note}, indent=2))
+                    return 0
+                print(f"Recorded {dec.decision} for {dec.envelope_id} -> {dec.ack_envelope_id} ({dec.to})")
+                return 0
 
         parser.error(f"Unhandled command: {args.command}")
         return 2

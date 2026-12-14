@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -14,15 +14,19 @@ from agent_harness.domain import (
     BusEnvelopeView,
     BusLeaseGrant,
     CommandResult,
-    DueReminder,
     GuardrailReport,
+    HarnessError,
+    HumanDeliveryRecord,
+    MemoryDocument,
     MemoryHit,
+    MemoryPutReceipt,
     RuntimeAdapterError,
     RuntimeHandle,
     RuntimeState,
     SandboxCheck,
     SessionRecord,
     StaleFenceOrClaimError,
+    format_utc_iso,
 )
 
 
@@ -186,60 +190,146 @@ class FakeRuntime:
 
 @dataclass
 class SavedSessionNote:
-    note_id: str
+    uri: str
+    kind: str
     title: str
     body: str
+    author: str
+    write_scopes: tuple[str, ...]
     tags: tuple[str, ...]
-    source_agent: str
+    trace_id: str = ""
+    envelope_id: str = ""
 
 
 class FakeMemory:
     def __init__(
         self,
         *,
-        reminders: list[DueReminder] | None = None,
         hits: list[MemoryHit] | None = None,
-        due_error: Exception | None = None,
-        recall_error: Exception | None = None,
+        search_error: Exception | None = None,
+        put_error: Exception | None = None,
     ) -> None:
-        self.reminders = list(reminders or [])
         self.hits = list(hits or [])
-        self.due_error = due_error
-        self.recall_error = recall_error
-        self.recall_calls: list[tuple[str, int]] = []
+        self.search_error = search_error
+        self.put_error = put_error
+        self.search_calls: list[tuple[str, int, tuple[str, ...]]] = []
         self.saved_notes: list[SavedSessionNote] = []
 
-    def due(self) -> list[DueReminder]:
-        if self.due_error is not None:
-            raise self.due_error
-        return list(self.reminders)
-
-    def recall_sessions(self, query: str, limit: int) -> list[MemoryHit]:
-        self.recall_calls.append((query, limit))
-        if self.recall_error is not None:
-            raise self.recall_error
+    def search(
+        self,
+        query: str,
+        *,
+        limit: int,
+        read_scopes: tuple[str, ...],
+        namespace: str | None = None,
+        kind: str | None = None,
+        tags: tuple[str, ...] = (),
+    ) -> list[MemoryHit]:
+        del namespace, kind, tags
+        self.search_calls.append((query, limit, read_scopes))
+        if self.search_error is not None:
+            raise self.search_error
         return list(self.hits[:limit])
 
-    def remember_session(
+    def put(
         self,
         *,
+        uri: str,
+        kind: str,
         title: str,
         body: str,
-        tags: tuple[str, ...],
-        source_agent: str,
-        note_id: str | None = None,
-    ) -> str:
-        resolved_id = note_id or f"handoff-{len(self.saved_notes) + 1:03d}"
+        author: str,
+        write_scopes: tuple[str, ...],
+        tags: tuple[str, ...] = (),
+        trace_id: str = "",
+        envelope_id: str = "",
+        source_uris: tuple[str, ...] = (),
+        create_only: bool = False,
+    ) -> MemoryPutReceipt:
+        del source_uris, create_only
+        if self.put_error is not None:
+            raise self.put_error
+        idx = len(self.saved_notes) + 1
         self.saved_notes.append(
             SavedSessionNote(
-                note_id=resolved_id,
+                uri=uri,
+                kind=kind,
                 title=title,
                 body=body,
+                author=author,
+                write_scopes=write_scopes,
                 tags=tags,
-                source_agent=source_agent,
+                trace_id=trace_id,
+                envelope_id=envelope_id,
             )
         )
-        return resolved_id
+        sha = f"{idx:064x}"
+        return MemoryPutReceipt(
+            uri=uri,
+            sha256=sha,
+            claim_check=f"{uri}#sha256={sha}",
+            created=True,
+            redactions_applied=0,
+        )
+
+    def get(
+        self,
+        uri: str,
+        *,
+        read_scopes: tuple[str, ...],
+        expected_sha256: str | None = None,
+    ) -> MemoryDocument:
+        del read_scopes
+        for note in self.saved_notes:
+            if note.uri == uri:
+                sha = expected_sha256 or ("a" * 64)
+                return MemoryDocument(
+                    uri=uri,
+                    sha256=sha,
+                    kind=note.kind,
+                    title=note.title,
+                    body=note.body,
+                    tags=note.tags,
+                    author=note.author,
+                )
+        raise HarnessError(f"Document not found: {uri}")
+
+
+class FakeHumanNotifier:
+    """In-memory idempotent HumanNotifierPort test double."""
+
+    def __init__(self, *, clock: FakeClock | None = None, fail_error: Exception | None = None) -> None:
+        self._clock = clock or FakeClock()
+        self.fail_error = fail_error
+        self.records: list[HumanDeliveryRecord] = []
+
+    def deliver(
+        self,
+        *,
+        idempotency_key: str,
+        title: str,
+        body: str,
+        metadata: tuple[tuple[str, str], ...] = (),
+    ) -> HumanDeliveryRecord:
+        if self.fail_error is not None:
+            raise self.fail_error
+        for existing in self.records:
+            if existing.idempotency_key == idempotency_key:
+                return replace(existing, duplicate=True)
+        rec = HumanDeliveryRecord(
+            idempotency_key=idempotency_key,
+            title=title,
+            body=body,
+            backend="outbox",
+            delivered_at=format_utc_iso(self._clock.now()),
+            duplicate=False,
+            metadata=metadata,
+        )
+        self.records.append(rec)
+        return rec
+
+    def list_deliveries(self, *, limit: int = 50) -> list[HumanDeliveryRecord]:
+        return list(self.records[-limit:])
 
 
 class FakeSandbox:
@@ -344,11 +434,19 @@ class FakeBus:
         actor_id: str,
         capabilities: tuple[str, ...],
         lease_seconds: int,
+        envelope_id: str | None = None,
     ) -> BusEnvelopeView | None:
-        del actor_id, capabilities, lease_seconds
+        del capabilities, lease_seconds
         if not self.queue:
             return None
-        return self.queue.pop(0)
+        if envelope_id is not None:
+            for idx, env in enumerate(self.queue):
+                if env.id == envelope_id:
+                    chosen = self.queue.pop(idx)
+                    return replace(chosen, status="leased", claimed_by=actor_id)
+            return None
+        chosen = self.queue.pop(0)
+        return replace(chosen, status="leased", claimed_by=actor_id)
 
     def extend_claim(
         self,
@@ -428,8 +526,10 @@ class FakeBus:
         tokens_out: int = 0,
         cost_usd: float = 0.0,
         tool_calls: tuple[str, ...] = (),
+        ttl_hops: int | None = None,
+        max_cost_usd: float = 0.0,
     ) -> BusEnvelopeView:
-        del driver, model, tokens_in, tokens_out, cost_usd, tool_calls
+        del driver, model, tokens_in, tokens_out, cost_usd, tool_calls, max_cost_usd
         if self.publish_error is not None:
             raise self.publish_error
         self._seq += 1
@@ -441,7 +541,7 @@ class FakeBus:
             from_actor=from_actor,
             to=to,
             kind=kind,
-            ttl_hops=4,
+            ttl_hops=ttl_hops if ttl_hops is not None else 4,
             payload_summary=summary,
             context_uris=context_uris,
             fencing_resource=fencing_resource,
@@ -449,6 +549,23 @@ class FakeBus:
         )
         self.published.append(env)
         return env
+
+    def list_envelopes(
+        self,
+        *,
+        status: str | None = None,
+        to: str | None = None,
+        limit: int = 50,
+    ) -> list[BusEnvelopeView]:
+        all_envs = [*self.queue, *self.published]
+        out: list[BusEnvelopeView] = []
+        for env in all_envs:
+            if status is not None and env.status != status:
+                continue
+            if to is not None and env.to != to:
+                continue
+            out.append(env)
+        return out[:limit]
 
     def acquire_lease(
         self,

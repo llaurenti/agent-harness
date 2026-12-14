@@ -1,54 +1,58 @@
-"""Subprocess adapter for the ai-memory CLI implementing MemoryPort."""
+"""Subprocess CLI adapter implementing MemoryPort over the agent-memory CLI."""
 
 from __future__ import annotations
 
 import json
 import os
-import re
 import subprocess
 from pathlib import Path
 from typing import Any
 
-from agent_harness.domain import DueReminder, HarnessError, MemoryHit
-
-_SAVED_ID_RE = re.compile(r"^Saved\s+\w+:\s+(\S+)\s+->\s+(.+)$")
+from agent_harness.domain import (
+    HarnessError,
+    MemoryDocument,
+    MemoryHit,
+    MemoryPutReceipt,
+)
 
 
 def _as_str(value: Any, default: str = "") -> str:
-    if value is None:
-        return default
-    return str(value)
+    return default if value is None else str(value)
 
 
-class AiMemoryCliAdapter:
-    """Shells out to ai-memory binary with shell=False and optional dir/db overrides."""
+def _as_tags(value: Any) -> tuple[str, ...]:
+    if not isinstance(value, list):
+        return ()
+    return tuple(str(t) for t in value if t is not None)
+
+
+class AgentMemoryCliAdapter:
+    """Shells out to `agent-memory` with `shell=False`, `--json`, and scoped flags."""
 
     def __init__(
         self,
         binary: Path,
         *,
-        memory_dir: Path | None = None,
-        db_path: Path | None = None,
+        vault_path: Path | None = None,
+        index_path: Path | None = None,
         timeout_seconds: int = 15,
     ) -> None:
         self._binary = binary
-        self._memory_dir = memory_dir
-        self._db_path = db_path
+        self._vault_path = vault_path
+        self._index_path = index_path
         self._timeout_seconds = timeout_seconds
 
     def _base_argv(self) -> list[str]:
         argv = [str(self._binary)]
-        if self._memory_dir is not None:
-            argv.extend(["--memory-dir", str(self._memory_dir)])
-        if self._db_path is not None:
-            argv.extend(["--db-path", str(self._db_path)])
+        if self._vault_path is not None:
+            argv.extend(["--vault", str(self._vault_path)])
+        if self._index_path is not None:
+            argv.extend(["--index", str(self._index_path)])
         return argv
 
-    def _invoke(self, sub_args: list[str], *, stdin_text: str | None = None) -> str:
-        argv = [*self._base_argv(), *sub_args]
-        child_env = {
-            k: v for k, v in os.environ.items() if k != "ANTIGRAVITY_CSRF_TOKEN"
-        }
+    def _invoke_json(self, sub_args: list[str], *, stdin_text: str | None = None) -> dict[str, Any]:
+        argv = [*self._base_argv(), "--json", *sub_args]
+        child_env = {k: v for k, v in os.environ.items() if k != "ANTIGRAVITY_CSRF_TOKEN"}
         try:
             proc = subprocess.run(
                 argv,
@@ -63,143 +67,151 @@ class AiMemoryCliAdapter:
             )
         except subprocess.TimeoutExpired:
             raise HarnessError(
-                f"ai-memory timed out after {self._timeout_seconds}s ({sub_args[0]})."
+                f"agent-memory timed out after {self._timeout_seconds}s ({sub_args[0]})."
             ) from None
         except FileNotFoundError:
-            raise HarnessError(f"ai-memory binary not found: {self._binary}") from None
+            raise HarnessError(f"agent-memory binary not found: {self._binary}") from None
         except (OSError, UnicodeDecodeError, ValueError) as exc:
-            raise HarnessError(f"Failed to execute ai-memory ({self._binary}): {exc}") from None
+            raise HarnessError(f"Failed to execute agent-memory ({self._binary}): {exc}") from None
 
         if proc.returncode != 0:
             err = " ".join(proc.stderr.strip().splitlines()) or "no stderr output"
-            raise HarnessError(
-                f"ai-memory {sub_args[0]} exited with code {proc.returncode}: {err}"
-            )
-        return proc.stdout
-
-    @staticmethod
-    def _parse_json_list(raw: str, *, context: str) -> list[dict[str, Any]]:
+            raise HarnessError(f"agent-memory {sub_args[0]} exited with code {proc.returncode}: {err}")
         try:
-            data = json.loads(raw)
+            data = json.loads(proc.stdout)
         except json.JSONDecodeError as exc:
-            raise HarnessError(f"ai-memory {context} returned invalid JSON: {exc.msg}") from None
-        if not isinstance(data, list):
-            raise HarnessError(
-                f"ai-memory {context} expected JSON list, got {type(data).__name__}."
-            )
-        result: list[dict[str, Any]] = []
-        for idx, item in enumerate(data):
-            if not isinstance(item, dict):
-                raise HarnessError(
-                    f"ai-memory {context} entry #{idx} is not a JSON object."
-                )
-            result.append(item)
-        return result
+            raise HarnessError(f"agent-memory {sub_args[0]} returned invalid JSON: {exc.msg}") from None
+        if not isinstance(data, dict):
+            raise HarnessError(f"agent-memory {sub_args[0]} returned non-object JSON payload.")
+        return data
 
-    def due(self) -> list[DueReminder]:
-        stdout = self._invoke(["due", "--json"])
-        items = self._parse_json_list(stdout, context="due")
-        reminders: list[DueReminder] = []
-        for item in items:
-            raw_tags = item.get("tags") or []
-            tags = (
-                tuple(str(t) for t in raw_tags if t is not None)
-                if isinstance(raw_tags, list)
-                else ()
-            )
-            reminders.append(
-                DueReminder(
-                    id=_as_str(item.get("id")),
-                    title=_as_str(item.get("title")),
-                    status=_as_str(item.get("status")),
-                    deliver_at=_as_str(item.get("deliver_at")),
-                    source_agent=_as_str(item.get("source_agent")),
-                    tags=tags,
-                    path=_as_str(item.get("path")),
-                    body=_as_str(item.get("body")),
-                )
-            )
-        return reminders
-
-    def recall_sessions(self, query: str, limit: int) -> list[MemoryHit]:
+    def search(
+        self,
+        query: str,
+        *,
+        limit: int,
+        read_scopes: tuple[str, ...],
+        namespace: str | None = None,
+        kind: str | None = None,
+        tags: tuple[str, ...] = (),
+    ) -> list[MemoryHit]:
         if limit <= 0 or not query.strip():
             return []
-        stdout = self._invoke(
-            ["recall", "--kind", "session", "--limit", str(limit), "--json", "--", query]
-        )
-        items = self._parse_json_list(stdout, context="recall")
+        args: list[str] = ["search", "--limit", str(limit)]
+        for scope in read_scopes:
+            args.extend(["--read-scope", scope])
+        if namespace:
+            args.extend(["--namespace", namespace])
+        if kind:
+            args.extend(["--kind", kind])
+        for tag in tags:
+            args.append(f"--tag={tag}")
+        args.extend(["--", query])
+
+        data = self._invoke_json(args)
+        raw_hits = data.get("hits")
+        if not isinstance(raw_hits, list):
+            raise HarnessError("agent-memory search response missing 'hits' list.")
         hits: list[MemoryHit] = []
-        for item in items:
-            raw_tags = item.get("tags") or []
-            tags = tuple(str(t) for t in raw_tags if t is not None) if isinstance(raw_tags, list) else ()
+        for idx, item in enumerate(raw_hits):
+            if not isinstance(item, dict):
+                raise HarnessError(f"agent-memory search hit #{idx} is not an object.")
+            cc = item.get("claim_check") if isinstance(item.get("claim_check"), dict) else {}
             score_raw = item.get("score", 0.0)
-            score = (
-                float(score_raw)
-                if isinstance(score_raw, (int, float)) and not isinstance(score_raw, bool)
-                else 0.0
-            )
+            score = float(score_raw) if isinstance(score_raw, (int, float)) and not isinstance(score_raw, bool) else 0.0
             hits.append(
                 MemoryHit(
-                    id=_as_str(item.get("id")),
-                    kind=_as_str(item.get("kind"), default="session"),
+                    uri=_as_str(cc.get("uri") or item.get("uri")),
+                    sha256=_as_str(cc.get("sha256") or item.get("sha256")),
+                    kind=_as_str(item.get("kind"), default="note"),
                     title=_as_str(item.get("title")),
-                    tags=tags,
-                    path=_as_str(item.get("path")),
+                    tags=_as_tags(item.get("tags")),
                     snippet=_as_str(item.get("snippet")),
                     score=score,
                 )
             )
         return hits
 
-    def remember_session(
+    def put(
         self,
         *,
+        uri: str,
+        kind: str,
         title: str,
         body: str,
-        tags: tuple[str, ...],
-        source_agent: str,
-        note_id: str | None = None,
-    ) -> str:
-        args = [
-            "remember",
-            "--kind=session",
+        author: str,
+        write_scopes: tuple[str, ...],
+        tags: tuple[str, ...] = (),
+        trace_id: str = "",
+        envelope_id: str = "",
+        source_uris: tuple[str, ...] = (),
+        create_only: bool = False,
+    ) -> MemoryPutReceipt:
+        args: list[str] = [
+            "put",
+            "--uri",
+            uri,
+            "--kind",
+            kind,
             f"--title={title}",
-            "--body=-",
-            f"--source-agent={source_agent}",
+            "--author",
+            author,
+            "--body",
+            "-",
         ]
-        if tags:
-            args.append(f"--tags={','.join(tags)}")
-        if note_id:
-            args.append(f"--id={note_id}")
+        for scope in write_scopes:
+            args.extend(["--write-scope", scope])
+        for tag in tags:
+            args.append(f"--tag={tag}")
+        if trace_id:
+            args.extend(["--trace", trace_id])
+        if envelope_id:
+            args.extend(["--envelope", envelope_id])
+        for src in source_uris:
+            args.extend(["--source-uri", src])
+        if create_only:
+            args.append("--create-only")
 
-        stdout = self._invoke(args, stdin_text=body).strip()
-        for line in stdout.splitlines():
-            match = _SAVED_ID_RE.match(line.strip())
-            if match:
-                return match.group(1)
-        if note_id:
-            return note_id
-        return stdout or "saved-session"
+        data = self._invoke_json(args, stdin_text=body)
+        cc = data.get("claim_check")
+        if not isinstance(cc, dict) or not cc.get("uri") or not cc.get("sha256"):
+            raise HarnessError("agent-memory put response missing 'claim_check'.")
+        red_raw = data.get("redactions_applied", 0)
+        red_count = int(red_raw) if isinstance(red_raw, int) and not isinstance(red_raw, bool) else 0
+        saved_uri = _as_str(cc["uri"])
+        saved_sha = _as_str(cc["sha256"])
+        return MemoryPutReceipt(
+            uri=saved_uri,
+            sha256=saved_sha,
+            claim_check=_as_str(cc.get("claim_check"), default=f"{saved_uri}#sha256={saved_sha}"),
+            created=bool(data.get("created", True)),
+            redactions_applied=red_count,
+        )
 
-    def remind(
+    def get(
         self,
+        uri: str,
         *,
-        message_id: str,
-        title: str,
-        body: str,
-        deliver_in: str,
-        tags: tuple[str, ...],
-        source_agent: str,
-    ) -> str:
-        args = [
-            "remind",
-            f"--id={message_id}",
-            f"--title={title}",
-            f"--in={deliver_in}",
-            "--body=-",
-            f"--source-agent={source_agent}",
-        ]
-        if tags:
-            args.append(f"--tags={','.join(tags)}")
-        stdout = self._invoke(args, stdin_text=body).strip()
-        return stdout or message_id
+        read_scopes: tuple[str, ...],
+        expected_sha256: str | None = None,
+    ) -> MemoryDocument:
+        args: list[str] = ["get"]
+        for scope in read_scopes:
+            args.extend(["--read-scope", scope])
+        if expected_sha256:
+            args.extend(["--sha256", expected_sha256])
+        args.extend(["--", uri])
+
+        data = self._invoke_json(args)
+        meta = data.get("meta")
+        if not isinstance(meta, dict):
+            raise HarnessError("agent-memory get response missing 'meta'.")
+        return MemoryDocument(
+            uri=_as_str(meta.get("uri"), default=uri),
+            sha256=_as_str(meta.get("sha256")),
+            kind=_as_str(meta.get("kind"), default="note"),
+            title=_as_str(meta.get("title")),
+            body=_as_str(data.get("body")),
+            tags=_as_tags(meta.get("tags")),
+            author=_as_str(meta.get("author")),
+        )

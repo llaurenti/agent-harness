@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Literal
 
 from agent_harness.domain import (
+    BUS_TOKEN_RE,
     ActiveSessionExistsError,
     AgentSpec,
     ArchiveResult,
@@ -26,8 +27,11 @@ from agent_harness.domain import (
     GuardrailBlockedError,
     GuardrailReport,
     HarnessError,
+    HumanDecisionResult,
+    HumanDeliveryRecord,
     KillSwitchError,
     PauseState,
+    PruneWorktreeResult,
     RoutingPermissionError,
     RuntimeAdapterError,
     SandboxPolicyError,
@@ -52,6 +56,7 @@ from agent_harness.ports import (
     ClockPort,
     CommandRunnerPort,
     GuardrailPort,
+    HumanNotifierPort,
     IdGenPort,
     KillSwitchPort,
     MemoryPort,
@@ -102,6 +107,7 @@ class HarnessService:
         kill_switch: KillSwitchPort | None = None,
         audit_log: AuditLogPort | None = None,
         bus: BusPort | None = None,
+        human_notifier: HumanNotifierPort | None = None,
         var_dir: Path | None = None,
     ) -> None:
         self._workspace_root = workspace_root
@@ -118,6 +124,7 @@ class HarnessService:
         self._kill_switch = kill_switch
         self._audit_log = audit_log
         self._bus = bus
+        self._human_notifier = human_notifier
         self._var_dir = var_dir or (workspace_root / "agents" / "var")
 
     @staticmethod
@@ -270,6 +277,27 @@ class HarnessService:
             return PauseState(paused=False, scope="none")
         return self._kill_switch.check(agent_id)
 
+    def _require_unpaused(self, agent_id: str, *, action: str | None = None) -> None:
+        ps = self._check_kill_switch(agent_id)
+        if not ps.paused:
+            return
+        if action:
+            self._record_audit(
+                AuditEvent(
+                    timestamp=format_utc_iso(self._clock.now()),
+                    agent_id=agent_id,
+                    action=action,
+                    outcome="PAUSED",
+                    detail=f"Blocked by {ps.scope} kill switch: {ps.reason}".strip(": "),
+                )
+            )
+        raise KillSwitchError(
+            scope="global" if ps.scope == "global" else "agent",
+            agent_id=ps.agent_id,
+            reason=ps.reason,
+            paused_at=ps.paused_at,
+        )
+
     def list_agents(self) -> list[AgentSpec]:
         """Return all valid registered agent manifests."""
         return self._registry.list_specs()
@@ -344,35 +372,19 @@ class HarnessService:
             ctx_lines.append("None.")
         sections.append("\n".join(ctx_lines))
 
-        # 6. Due Reminders (ai-memory)
-        rem_lines = ["## Due Reminders (ai-memory)", ""]
-        try:
-            reminders = self._memory.due()
-        except (HarnessError, OSError, ValueError, RuntimeError) as exc:
-            msg = f"Failed to load due reminders from memory: {exc}"
-            warnings.append(msg)
-            rem_lines.append(f"> WARNING: {msg}")
-        else:
-            if not reminders:
-                rem_lines.append("None.")
-            else:
-                for rem in reminders:
-                    rem_lines.append(
-                        f"- [{rem.id}] ({rem.status}, due {rem.deliver_at}) {rem.title}"
-                    )
-                    body_preview = " ".join(rem.body.strip().splitlines())
-                    if body_preview:
-                        rem_lines.append(f"  - {body_preview[:240]}")
-        sections.append("\n".join(rem_lines))
-
-        # 7. Latest Session Handoffs
-        handoff_lines = ["## Latest Session Handoffs", ""]
+        # 6. Latest Session Handoffs (agent-memory)
+        handoff_lines = ["## Latest Session Handoffs (agent-memory)", ""]
         recall_query = spec.memory_recall_query.strip() or spec.memory_namespace.strip() or spec.id
         if spec.memory_recall_limit == 0:
             handoff_lines.append("None.")
         else:
             try:
-                hits = self._memory.recall_sessions(recall_query, spec.memory_recall_limit)
+                hits = self._memory.search(
+                    recall_query,
+                    limit=spec.memory_recall_limit,
+                    read_scopes=spec.effective_memory_read_scopes(),
+                    kind="session",
+                )
             except (HarnessError, OSError, ValueError, RuntimeError) as exc:
                 msg = f"Failed to recall session handoffs from memory: {exc}"
                 warnings.append(msg)
@@ -382,14 +394,14 @@ class HarnessService:
                     handoff_lines.append("None.")
                 else:
                     for hit in hits:
-                        path_part = f" -> `{hit.path}`" if hit.path else ""
-                        handoff_lines.append(f"- [{hit.id}] {hit.title}{path_part}")
+                        sha_part = f" (sha256={hit.sha256[:12]})" if hit.sha256 else ""
+                        handoff_lines.append(f"- [{hit.uri}]{sha_part} {hit.title}")
                         snippet_clean = " ".join(hit.snippet.strip().splitlines())
                         if snippet_clean:
                             handoff_lines.append(f"  - {snippet_clean}")
         sections.append("\n".join(handoff_lines))
 
-        # 8. Live Workspace Status Snapshot
+        # 7. Live Workspace Status Snapshot
         status_lines = ["## Live Workspace Status Snapshot", ""]
         if not spec.status_command:
             status_lines.append("Not configured.")
@@ -464,68 +476,29 @@ class HarnessService:
     ) -> SpawnResult:
         """Spawn a new managed session, enforcing kill switch, sandbox readiness, and <= 1 active session."""
         spec = self._registry.get_spec(agent_id)
-        pause_state = self._check_kill_switch(spec.id)
-        if pause_state.paused:
-            now_iso = format_utc_iso(self._clock.now())
-            self._record_audit(
-                AuditEvent(
-                    timestamp=now_iso,
-                    agent_id=spec.id,
-                    action="spawn",
-                    outcome="PAUSED",
-                    detail=f"Blocked by {pause_state.scope} kill switch: {pause_state.reason}".strip(": "),
-                )
-            )
-            raise KillSwitchError(
-                scope="global" if pause_state.scope == "global" else "agent",
-                agent_id=pause_state.agent_id,
-                reason=pause_state.reason,
-                paused_at=pause_state.paused_at,
-            )
+        self._require_unpaused(spec.id, action="spawn")
         self._enforce_budget(spec, action="spawn")
         chosen_runtime = runtime_name or self._default_runtime
         runtime = self._runtimes.get(chosen_runtime)
         if runtime is None:
             available = ", ".join(sorted(self._runtimes)) or "none"
-            raise RuntimeAdapterError(
-                f"Unknown runtime {chosen_runtime!r}. Available: {available}."
-            )
+            raise RuntimeAdapterError(f"Unknown runtime {chosen_runtime!r}. Available: {available}.")
 
         sandbox_check = self._sandbox.check_ready(spec, self._workspace_root)
         if spec.sandbox_policy != "none" and not sandbox_check.ready:
-            raise SandboxPolicyError(
-                f"Sandbox policy {spec.sandbox_policy!r} check failed for agent "
-                f"{spec.id!r}: {sandbox_check.detail}"
-            )
+            raise SandboxPolicyError(f"Sandbox policy {spec.sandbox_policy!r} check failed for agent {spec.id!r}: {sandbox_check.detail}")
 
-        existing_active = [
-            rec
-            for rec in self._sessions.list_sessions(agent_id=spec.id)
-            if rec.status == "active"
-        ]
+        existing_active = [rec for rec in self._sessions.list_sessions(agent_id=spec.id) if rec.status == "active"]
         if existing_active and not force:
             first = existing_active[0]
-            raise ActiveSessionExistsError(
-                agent_id=spec.id,
-                session_id=first.session_id,
-                conversation_id=first.conversation_id,
-            )
+            raise ActiveSessionExistsError(agent_id=spec.id, session_id=first.session_id, conversation_id=first.conversation_id)
 
         bootstrap = self.compile_bootstrap(spec.id, task_note=task_note)
-        effective_title = (
-            title.strip() if title and title.strip() else f"{spec.name} ({spec.id})"
-        )
+        effective_title = title.strip() if title and title.strip() else f"{spec.name} ({spec.id})"
         effective_model = model.strip() if model and model.strip() else spec.model_tier
         effective_pin = spec.pin_conversation if pin is None else pin
 
-        handle = runtime.create_session(
-            title=effective_title,
-            prompt=bootstrap.prompt,
-            model=effective_model,
-            tags=spec.tags,
-            pin=effective_pin,
-        )
-
+        handle = runtime.create_session(title=effective_title, prompt=bootstrap.prompt, model=effective_model, tags=spec.tags, pin=effective_pin)
         now_iso = format_utc_iso(self._clock.now())
         record = SessionRecord(
             session_id=self._id_gen.new_id(f"sess-{spec.id}"),
@@ -538,28 +511,10 @@ class HarnessService:
             updated_at=now_iso,
             tags=spec.tags,
         )
-        batch = [
-            *(replace(prior, status="superseded", updated_at=now_iso) for prior in existing_active),
-            record,
-        ]
-        self._sessions.save_sessions(batch)
-
+        self._sessions.save_sessions([*(replace(prior, status="superseded", updated_at=now_iso) for prior in existing_active), record])
         combined_warnings = bootstrap.warnings + handle.warnings
-        self._record_audit(
-            AuditEvent(
-                timestamp=now_iso,
-                agent_id=spec.id,
-                action="spawn",
-                outcome="OK",
-                detail=f"session={record.session_id} runtime={runtime.name}",
-            )
-        )
-        return SpawnResult(
-            record=record,
-            bootstrap=bootstrap,
-            runtime_output=handle.output,
-            warnings=combined_warnings,
-        )
+        self._record_audit(AuditEvent(timestamp=now_iso, agent_id=spec.id, action="spawn", outcome="OK", detail=f"session={record.session_id} runtime={runtime.name}"))
+        return SpawnResult(record=record, bootstrap=bootstrap, runtime_output=handle.output, warnings=combined_warnings)
 
     def status(self, agent_id: str | None = None) -> list[SessionStatusEntry]:
         """Return stored sessions reconciled with live runtime state where available."""
@@ -694,20 +649,18 @@ class HarnessService:
         now_iso = format_utc_iso(aware_now)
         stamp_compact = aware_now.strftime("%Y-%m-%dt%H%M%Sz")
         raw_note_id = self._id_gen.new_id(f"{stamp_compact}-{spec.id}-ckpt")
-        note_id = _SAFE_NOTE_ID_RE.sub("-", raw_note_id.lower()).strip("-")
+        note_id = _SAFE_NOTE_ID_RE.sub("-", raw_note_id.lower()).strip("-")[:64].rstrip("-")
+        if not note_id:
+            note_id = "ckpt"
+        target_uri = f"memory://sessions/{spec.id}/{note_id}"
 
         cleaned_actions = [item.strip() for item in next_actions if item.strip()]
-        action_lines = (
-            "\n".join(f"- {action}" for action in cleaned_actions)
-            if cleaned_actions
-            else "- None."
-        )
+        action_lines = "\n".join(f"- {action}" for action in cleaned_actions) if cleaned_actions else "- None."
         raw_title = f"{spec.id} checkpoint {now_iso}"
         raw_body = (
             f"- **Agent:** {spec.id}\n"
             f"- **Session ID:** {target.session_id if target else 'none'}\n"
-            f"- **Conversation ID:** "
-            f"{target.conversation_id if (target and target.conversation_id) else 'none'}\n"
+            f"- **Conversation ID:** {target.conversation_id if (target and target.conversation_id) else 'none'}\n"
             f"- **Timestamp (UTC):** {now_iso}\n\n"
             f"## Summary\n\n{summary.strip()}\n\n"
             f"## Next Actions\n\n{action_lines}\n"
@@ -716,29 +669,22 @@ class HarnessService:
         scrubbed_body = self._guardrails.scrub_secrets(raw_body)
         scrubbed = (scrubbed_title != raw_title) or (scrubbed_body != raw_body)
 
-        tags = _dedupe_tags(
-            [
-                spec.memory_namespace or spec.id,
-                "checkpoint",
-                *spec.memory_tags,
-                *spec.tags,
-            ]
-        )
-        handoff_id = self._memory.remember_session(
+        tags = _dedupe_tags([spec.memory_namespace or spec.id, "checkpoint", *spec.memory_tags, *spec.tags])
+        receipt = self._memory.put(
+            uri=target_uri,
+            kind="session",
             title=scrubbed_title,
             body=scrubbed_body,
+            author=self._actor_id(spec),
+            write_scopes=spec.effective_memory_write_scopes(),
             tags=tags,
-            source_agent=spec.id,
-            note_id=note_id,
+            trace_id=(target.trace_id or "") if target else "",
+            envelope_id=(target.claimed_envelope_id or "") if target else "",
         )
+        handoff_id = receipt.claim_check
 
         if target is not None:
-            updated = replace(
-                target,
-                updated_at=now_iso,
-                last_checkpoint_at=now_iso,
-                last_handoff_id=handoff_id,
-            )
+            updated = replace(target, updated_at=now_iso, last_checkpoint_at=now_iso, last_handoff_id=handoff_id)
             self._sessions.save_session(updated)
 
         return CheckpointResult(
@@ -990,6 +936,8 @@ class HarnessService:
                     tokens_in=tokens_in,
                     tokens_out=tokens_out,
                     cost_usd=cost_usd,
+                    ttl_hops=spec.loop_dispatch_ttl_hops,
+                    max_cost_usd=spec.loop_dispatch_max_cost_usd or 0.0,
                 )
                 reminder_id = dispatched.id
                 notified = True
@@ -1058,35 +1006,36 @@ class HarnessService:
         detail_body: str,
         timestamp: str,
     ) -> tuple[str, bool]:
-        reminder_id = f"tick-{spec.id}-{outcome.lower()}"
         title = f"[{outcome}] {spec.id} loop check"
-        body = (
-            f"- **Agent:** {spec.id}\n"
-            f"- **Outcome:** {outcome}\n"
-            f"- **Timestamp (UTC):** {timestamp}\n"
-            f"- **Summary:** {summary}\n\n"
-            f"```text\n{detail_body}\n```\n"
-        )
-        tags = _dedupe_tags(
-            [
-                spec.memory_namespace or spec.id,
-                "tick",
-                outcome.lower(),
-                *spec.memory_tags,
-            ]
-        )
-        try:
-            self._memory.remind(
-                message_id=reminder_id,
-                title=title,
-                body=body,
-                deliver_in=spec.loop_remind_in,
-                tags=tags,
-                source_agent=spec.id,
-            )
-            return reminder_id, True
-        except (HarnessError, OSError, ValueError, RuntimeError):
-            return reminder_id, False
+        if self._bus is not None:
+            kind = "event" if spec.loop_notify_to.startswith("topic:") else "approval_req"
+            msg = self._guardrails.scrub_secrets(f"{title}: {summary} | {detail_body}")[:1800]
+            try:
+                env = self._bus.publish(
+                    from_actor=self._actor_id(spec),
+                    to=spec.loop_notify_to,
+                    kind=kind,
+                    summary=msg,
+                    driver="tick",
+                )
+                return env.id, True
+            except (HarnessError, OSError, ValueError, RuntimeError):
+                return "", False
+        if self._human_notifier is not None:
+            digest = hashlib.sha256(detail_body.encode("utf-8")).hexdigest()[:12]
+            idem_key = f"tick:{spec.id}:{outcome.lower()}:{digest}"
+            body = f"Agent: {spec.id}\nOutcome: {outcome}\nTimestamp: {timestamp}\nSummary: {summary}\n\n{detail_body}"
+            try:
+                rec = self._human_notifier.deliver(
+                    idempotency_key=idem_key,
+                    title=title,
+                    body=self._guardrails.scrub_secrets(body),
+                    metadata=(("agent_id", spec.id), ("outcome", outcome)),
+                )
+                return rec.idempotency_key, True
+            except (HarnessError, OSError, ValueError, RuntimeError):
+                return idem_key, False
+        return "", False
 
     # ---- v0.3 Fenced Bus Lifecycle (claim -> turn-check -> emit / fail-claim) ----
 
@@ -1101,50 +1050,23 @@ class HarnessService:
         """Claim a task envelope from agent-bus and atomically acquire workspace/pool leases."""
         spec = self._registry.get_spec(agent_id)
         bus = self._require_bus()
-        pause_state = self._check_kill_switch(spec.id)
-        if pause_state.paused:
-            raise KillSwitchError(
-                scope="global" if pause_state.scope == "global" else "agent",
-                agent_id=pause_state.agent_id,
-                reason=pause_state.reason,
-                paused_at=pause_state.paused_at,
-            )
+        self._require_unpaused(spec.id)
         self._enforce_budget(spec, action="claim")
 
         sandbox_check = self._sandbox.check_ready(spec, self._workspace_root)
         if spec.sandbox_policy != "none" and not sandbox_check.ready:
-            raise SandboxPolicyError(
-                f"Sandbox policy {spec.sandbox_policy!r} check failed for agent "
-                f"{spec.id!r}: {sandbox_check.detail}"
-            )
+            raise SandboxPolicyError(f"Sandbox policy {spec.sandbox_policy!r} check failed for agent {spec.id!r}: {sandbox_check.detail}")
 
-        existing_active = [
-            rec
-            for rec in self._sessions.list_sessions(agent_id=spec.id)
-            if rec.status == "active"
-        ]
+        existing_active = [rec for rec in self._sessions.list_sessions(agent_id=spec.id) if rec.status == "active"]
         if existing_active and existing_active[-1].claimed_envelope_id and not force:
             first = existing_active[-1]
-            raise ActiveSessionExistsError(
-                agent_id=spec.id,
-                session_id=first.session_id,
-                conversation_id=first.conversation_id,
-            )
+            raise ActiveSessionExistsError(agent_id=spec.id, session_id=first.session_id, conversation_id=first.conversation_id)
 
         actor_id = self._actor_id(spec)
         capabilities = spec.bus_capabilities or (spec.id,)
         chosen_driver = runtime_name or (self._default_runtime if spawn_session else "bus")
-        bus.register_cell(
-            cell_id=actor_id,
-            driver=chosen_driver,
-            capabilities=capabilities,
-            ttl_seconds=spec.bus_discovery_ttl_seconds,
-        )
-        env = bus.claim(
-            actor_id=actor_id,
-            capabilities=capabilities,
-            lease_seconds=spec.bus_claim_lease_seconds,
-        )
+        bus.register_cell(cell_id=actor_id, driver=chosen_driver, capabilities=capabilities, ttl_seconds=spec.bus_discovery_ttl_seconds)
+        env = bus.claim(actor_id=actor_id, capabilities=capabilities, lease_seconds=spec.bus_claim_lease_seconds)
         if env is None:
             return None
 
@@ -1370,96 +1292,41 @@ class HarnessService:
         """
         spec = self._registry.get_spec(agent_id)
         bus = self._require_bus()
-        pause_state = self._check_kill_switch(spec.id)
-        if pause_state.paused:
-            raise KillSwitchError(
-                scope="global" if pause_state.scope == "global" else "agent",
-                agent_id=pause_state.agent_id,
-                reason=pause_state.reason,
-                paused_at=pause_state.paused_at,
-            )
+        self._require_unpaused(spec.id)
         session = self._resolve_target_session(spec.id, session_id=session_id)
         actor_id = self._actor_id(spec)
         now_iso = format_utc_iso(self._clock.now())
 
         capabilities = spec.bus_capabilities or (spec.id,)
-        disc_exp = bus.register_cell(
-            cell_id=actor_id,
-            driver=session.runtime,
-            capabilities=capabilities,
-            ttl_seconds=spec.bus_discovery_ttl_seconds,
-        )
+        disc_exp = bus.register_cell(cell_id=actor_id, driver=session.runtime, capabilities=capabilities, ttl_seconds=spec.bus_discovery_ttl_seconds)
 
         new_claim_exp = session.claim_expires_at
         new_lease_exp = session.lease_expires_at
         try:
             if session.claimed_envelope_id:
-                ext = bus.extend_claim(
-                    envelope_id=session.claimed_envelope_id,
-                    actor_id=actor_id,
-                    lease_seconds=spec.bus_claim_lease_seconds,
-                )
+                ext = bus.extend_claim(envelope_id=session.claimed_envelope_id, actor_id=actor_id, lease_seconds=spec.bus_claim_lease_seconds)
                 new_claim_exp = ext.claim_expires_at
 
             if session.lease_id:
-                renewed = bus.renew_lease(
-                    lease_id=session.lease_id,
-                    holder=actor_id,
-                    ttl_seconds=spec.lease_ttl_seconds,
-                )
-                if (
-                    session.lease_mode == "WRITE"
-                    and session.fencing_epoch is not None
-                    and renewed.fencing_epoch != session.fencing_epoch
-                ):
-                    raise StaleFenceOrClaimError(
-                        f"Fencing epoch drifted on {session.fencing_resource!r}: "
-                        f"session holds {session.fencing_epoch}, bus reports {renewed.fencing_epoch}."
-                    )
+                renewed = bus.renew_lease(lease_id=session.lease_id, holder=actor_id, ttl_seconds=spec.lease_ttl_seconds)
+                if session.lease_mode == "WRITE" and session.fencing_epoch is not None and renewed.fencing_epoch != session.fencing_epoch:
+                    raise StaleFenceOrClaimError(f"Fencing epoch drifted on {session.fencing_resource!r}: session holds {session.fencing_epoch}, bus reports {renewed.fencing_epoch}.")
                 new_lease_exp = renewed.expires_at
 
             for pid in session.pool_lease_ids:
-                bus.renew_lease(
-                    lease_id=pid,
-                    holder=actor_id,
-                    ttl_seconds=spec.lease_ttl_seconds,
-                )
+                bus.renew_lease(lease_id=pid, holder=actor_id, ttl_seconds=spec.lease_ttl_seconds)
         except StaleFenceOrClaimError as exc:
             if session.claimed_envelope_id:
                 try:
-                    bus.nack(
-                        envelope_id=session.claimed_envelope_id,
-                        actor_id=actor_id,
-                        requeue=True,
-                        reason="stale_fence_or_claim_on_turn_check",
-                    )
+                    bus.nack(envelope_id=session.claimed_envelope_id, actor_id=actor_id, requeue=True, reason="stale_fence_or_claim_on_turn_check")
                 except HarnessError:
                     pass
-            self._release_session_leases_best_effort(
-                bus=bus,
-                actor_id=actor_id,
-                lease_id=session.lease_id,
-                pool_lease_ids=session.pool_lease_ids,
-            )
-            cleared = self._clear_claim_fields(session, now_iso=now_iso)
-            self._sessions.save_session(cleared)
-            self._record_audit(
-                AuditEvent(
-                    timestamp=now_iso,
-                    agent_id=spec.id,
-                    action="turn_check",
-                    outcome="ERROR",
-                    detail=f"Stale fence/claim nacked & cleared: {_short_reason(str(exc), max_len=180)}",
-                )
-            )
+            self._release_session_leases_best_effort(bus=bus, actor_id=actor_id, lease_id=session.lease_id, pool_lease_ids=session.pool_lease_ids)
+            self._sessions.save_session(self._clear_claim_fields(session, now_iso=now_iso))
+            self._record_audit(AuditEvent(timestamp=now_iso, agent_id=spec.id, action="turn_check", outcome="ERROR", detail=f"Stale fence/claim nacked & cleared: {_short_reason(str(exc), max_len=180)}"))
             raise
 
-        updated = replace(
-            session,
-            updated_at=now_iso,
-            claim_expires_at=new_claim_exp,
-            lease_expires_at=new_lease_exp,
-        )
+        updated = replace(session, updated_at=now_iso, claim_expires_at=new_claim_exp, lease_expires_at=new_lease_exp)
         self._sessions.save_session(updated)
         return TurnHeartbeatResult(
             agent_id=spec.id,
@@ -1490,29 +1357,15 @@ class HarnessService:
         """Guardrail-check and emit a fenced causal envelope; nack & stop if fence is stale."""
         spec = self._registry.get_spec(agent_id)
         bus = self._require_bus()
-        pause_state = self._check_kill_switch(spec.id)
-        if pause_state.paused:
-            raise KillSwitchError(
-                scope="global" if pause_state.scope == "global" else "agent",
-                agent_id=pause_state.agent_id,
-                reason=pause_state.reason,
-                paused_at=pause_state.paused_at,
-            )
+        self._require_unpaused(spec.id)
 
         if not self._dest_allowed(to, spec.bus_emits_allowed):
-            raise RoutingPermissionError(
-                f"Agent {spec.id!r} is not permitted to emit to {to!r}; "
-                f"allowed={list(spec.bus_emits_allowed)}."
-            )
+            raise RoutingPermissionError(f"Agent {spec.id!r} is not permitted to emit to {to!r}; allowed={list(spec.bus_emits_allowed)}.")
 
         report = self.check_guardrails(spec.id, summary)
         if not report.ok:
-            reasons = "; ".join(
-                f"{v.rule}: {v.message}" for v in report.violations if v.severity == "error"
-            )
-            raise GuardrailBlockedError(
-                f"Outbound bus emission blocked by guardrails for {spec.id!r}: {reasons}"
-            )
+            reasons = "; ".join(f"{v.rule}: {v.message}" for v in report.violations if v.severity == "error")
+            raise GuardrailBlockedError(f"Outbound bus emission blocked by guardrails for {spec.id!r}: {reasons}")
 
         now_iso = format_utc_iso(self._clock.now())
         actor_id = self._actor_id(spec)
@@ -1563,31 +1416,12 @@ class HarnessService:
             if session is not None:
                 if session.claimed_envelope_id:
                     try:
-                        bus.nack(
-                            envelope_id=session.claimed_envelope_id,
-                            actor_id=actor_id,
-                            requeue=True,
-                            reason="stale_fencing_epoch_on_emit",
-                        )
+                        bus.nack(envelope_id=session.claimed_envelope_id, actor_id=actor_id, requeue=True, reason="stale_fencing_epoch_on_emit")
                     except HarnessError:
                         pass
-                self._release_session_leases_best_effort(
-                    bus=bus,
-                    actor_id=actor_id,
-                    lease_id=session.lease_id,
-                    pool_lease_ids=session.pool_lease_ids,
-                )
-                cleared = self._clear_claim_fields(session, now_iso=now_iso)
-                self._sessions.save_session(cleared)
-            self._record_audit(
-                AuditEvent(
-                    timestamp=now_iso,
-                    agent_id=spec.id,
-                    action="emit",
-                    outcome="ERROR",
-                    detail=f"Stale fence on emit (auto-nacked): {_short_reason(str(exc), max_len=180)}",
-                )
-            )
+                self._release_session_leases_best_effort(bus=bus, actor_id=actor_id, lease_id=session.lease_id, pool_lease_ids=session.pool_lease_ids)
+                self._sessions.save_session(self._clear_claim_fields(session, now_iso=now_iso))
+            self._record_audit(AuditEvent(timestamp=now_iso, agent_id=spec.id, action="emit", outcome="ERROR", detail=f"Stale fence on emit (auto-nacked): {_short_reason(str(exc), max_len=180)}"))
             raise
 
         acked_id: str | None = None
@@ -1597,29 +1431,11 @@ class HarnessService:
                 bus.ack(envelope_id=session.claimed_envelope_id, actor_id=actor_id)
                 acked_id = session.claimed_envelope_id
             if session.lease_id or session.pool_lease_ids:
-                self._release_session_leases_best_effort(
-                    bus=bus,
-                    actor_id=actor_id,
-                    lease_id=session.lease_id,
-                    pool_lease_ids=session.pool_lease_ids,
-                )
+                self._release_session_leases_best_effort(bus=bus, actor_id=actor_id, lease_id=session.lease_id, pool_lease_ids=session.pool_lease_ids)
                 released = True
-            cleared = self._clear_claim_fields(session, now_iso=now_iso)
-            self._sessions.save_session(cleared)
+            self._sessions.save_session(self._clear_claim_fields(session, now_iso=now_iso))
 
-        self._record_audit(
-            AuditEvent(
-                timestamp=now_iso,
-                agent_id=spec.id,
-                action="emit",
-                outcome="OK",
-                detail=f"emitted={emitted.id} to={to} acked={acked_id or 'none'}",
-                cost_usd=cost_usd,
-                tokens_in=tokens_in,
-                tokens_out=tokens_out,
-                model=model,
-            )
-        )
+        self._record_audit(AuditEvent(timestamp=now_iso, agent_id=spec.id, action="emit", outcome="OK", detail=f"emitted={emitted.id} to={to} acked={acked_id or 'none'}", cost_usd=cost_usd, tokens_in=tokens_in, tokens_out=tokens_out, model=model))
         return EmitResult(
             agent_id=spec.id,
             session_id=session.session_id if session else "",
@@ -1683,3 +1499,176 @@ class HarnessService:
             )
         )
         return cleared
+
+    # ---- v0.4 Human Driver (HITL + 2.C Idempotency) & Post-Merge Worktree Pruning ----
+
+    def human_inbox(self, *, role: str = "human.approver", limit: int = 50) -> list[BusEnvelopeView]:
+        """List ready bus envelopes addressed to role:<role>."""
+        clean_role = role.strip()
+        if not BUS_TOKEN_RE.fullmatch(clean_role):
+            raise SpecValidationError(f"Invalid human role capability: {role!r}.")
+        if isinstance(limit, bool) or limit < 1:
+            raise SpecValidationError("limit must be >= 1.")
+        return self._require_bus().list_envelopes(status="ready", to=f"role:{clean_role}", limit=limit)
+
+    def human_deliver(
+        self,
+        *,
+        role: str = "human.approver",
+        limit: int = 50,
+        notifier: HumanNotifierPort | None = None,
+    ) -> list[HumanDeliveryRecord]:
+        """Deliver ready human inbox envelopes idempotently without prematurely acking."""
+        target = notifier or self._human_notifier
+        if target is None:
+            raise HarnessError("HumanNotifierPort is not configured.")
+        envelopes = self.human_inbox(role=role, limit=limit)
+        records: list[HumanDeliveryRecord] = []
+        for env in envelopes:
+            rec = target.deliver(
+                idempotency_key=env.id,
+                title=f"[{env.kind}] {env.from_actor} -> {env.to}",
+                body=env.payload_summary,
+                metadata=(("envelope_id", env.id), ("trace_id", env.trace_id), ("from_actor", env.from_actor)),
+            )
+            records.append(rec)
+        return records
+
+    def human_decide(
+        self,
+        envelope_id: str,
+        *,
+        actor: str,
+        decision: Literal["approved", "rejected"],
+        note: str,
+        to: str | None = None,
+        role: str = "human.approver",
+    ) -> HumanDecisionResult:
+        """Claim exact target envelope, publish scrubbed approval_ack, and ack original."""
+        clean_actor = actor.strip()
+        if not clean_actor.startswith("human:") or not BUS_TOKEN_RE.fullmatch(clean_actor[len("human:") :]):
+            raise SpecValidationError(f"Invalid human actor ID {actor!r}: expected 'human:<id>'.")
+        if decision not in {"approved", "rejected"}:
+            raise SpecValidationError(f"Decision must be 'approved' or 'rejected', got {decision!r}.")
+        clean_env_id = envelope_id.strip()
+        if not clean_env_id:
+            raise SpecValidationError("envelope_id must be non-empty.")
+
+        bus = self._require_bus()
+        matches = [e for e in bus.list_envelopes(status=None, limit=500) if e.id == clean_env_id]
+        if not matches:
+            raise SpecValidationError(f"Envelope {clean_env_id!r} not found on bus.")
+        target = matches[0]
+        if target.status == "ready":
+            cap = target.to[len("role:") :] if target.to.startswith("role:") else role.strip()
+            claimed = bus.claim(actor_id=clean_actor, capabilities=(cap,), lease_seconds=300, envelope_id=clean_env_id)
+            if claimed is None or claimed.id != clean_env_id:
+                raise StaleFenceOrClaimError(f"Could not claim target envelope {clean_env_id!r}.")
+        elif target.status == "leased":
+            if target.claimed_by and target.claimed_by != clean_actor:
+                raise StaleFenceOrClaimError(f"Envelope {clean_env_id!r} is leased by {target.claimed_by!r}.")
+        else:
+            raise StaleFenceOrClaimError(f"Envelope {clean_env_id!r} has status {target.status!r}; cannot decide.")
+
+        clean_note = self._guardrails.scrub_secrets(note.strip() or decision)
+        dest = (to or target.from_actor).strip()
+        tag = "APPROVED" if decision == "approved" else "REJECTED"
+        ack_env = bus.publish(
+            from_actor=clean_actor,
+            to=dest,
+            kind="approval_ack",
+            summary=f"[{tag}] {clean_note}",
+            parent_id=clean_env_id,
+            driver="human",
+        )
+        bus.ack(envelope_id=clean_env_id, actor_id=clean_actor)
+        self._record_audit(
+            AuditEvent(
+                timestamp=format_utc_iso(self._clock.now()),
+                agent_id=clean_actor,
+                action="human_decide",
+                outcome="OK",
+                detail=f"env={clean_env_id} decision={decision} ack={ack_env.id} to={dest}",
+            )
+        )
+        return HumanDecisionResult(
+            envelope_id=clean_env_id,
+            ack_envelope_id=ack_env.id,
+            actor_id=clean_actor,
+            decision=decision,
+            to=dest,
+            note=clean_note,
+        )
+
+    def prune_worktree(
+        self,
+        agent_id: str,
+        *,
+        session_id: str | None = None,
+        delete_branch: bool = False,
+    ) -> PruneWorktreeResult:
+        """Safely remove an emitted worktree after claim/lease release."""
+        spec = self._registry.get_spec(agent_id)
+        target: SessionRecord | None = None
+        if session_id is not None:
+            rec = self._sessions.get_session(session_id)
+            if rec is None or rec.agent_id != spec.id:
+                raise SessionNotFoundError(f"Session {session_id!r} not found for agent {spec.id!r}.")
+            target = rec
+        else:
+            with_wt = [r for r in self._sessions.list_sessions(agent_id=spec.id) if r.worktree_path]
+            if not with_wt:
+                raise SessionNotFoundError(f"No session with worktree found for agent {spec.id!r}.")
+            target = with_wt[-1]
+
+        if not target.worktree_path:
+            raise WorkspaceLeaseError(f"Session {target.session_id!r} has no worktree_path to prune.")
+        if target.claimed_envelope_id or target.lease_id or target.pool_lease_ids:
+            raise WorkspaceLeaseError(
+                f"Cannot prune worktree for {target.session_id!r}: active claim or lease still held."
+            )
+
+        wt_root = (self._var_dir / "worktrees").resolve(strict=False)
+        wt_path = Path(target.worktree_path).resolve(strict=False)
+        if not wt_path.is_relative_to(wt_root):
+            raise WorkspaceLeaseError(f"Refusing to prune path outside worktrees dir: {target.worktree_path!r}")
+
+        base_repo = resolve_workspace_path(self._workspace_root, spec.sandbox_project_dir) if spec.sandbox_project_dir else self._workspace_root
+        if wt_path.exists():
+            res = self._command_runner.run(("git", "-C", str(base_repo), "worktree", "remove", "--force", str(wt_path)), self._workspace_root, 30)
+            if res.timed_out or res.error or res.returncode != 0:
+                detail = res.error or res.stderr.strip() or f"exit {res.returncode}"
+                raise WorkspaceLeaseError(f"git worktree remove failed for {wt_path}: {detail}")
+        else:
+            self._command_runner.run(("git", "-C", str(base_repo), "worktree", "prune"), self._workspace_root, 30)
+
+        branch_deleted = False
+        if delete_branch and target.worktree_branch and target.worktree_branch.startswith("mesh/"):
+            br_res = self._command_runner.run(("git", "-C", str(base_repo), "branch", "-D", target.worktree_branch), self._workspace_root, 30)
+            if not br_res.timed_out and not br_res.error and br_res.returncode == 0:
+                branch_deleted = True
+
+        now_iso = format_utc_iso(self._clock.now())
+        updated = replace(
+            target,
+            updated_at=now_iso,
+            worktree_path=None,
+            worktree_branch=None if branch_deleted else target.worktree_branch,
+        )
+        self._sessions.save_session(updated)
+        self._record_audit(
+            AuditEvent(
+                timestamp=now_iso,
+                agent_id=spec.id,
+                action="prune_worktree",
+                outcome="WORKTREE_PRUNED",
+                detail=f"session={target.session_id} path={wt_path} branch_deleted={branch_deleted}",
+            )
+        )
+        return PruneWorktreeResult(
+            agent_id=spec.id,
+            session_id=target.session_id,
+            worktree_path=str(wt_path),
+            worktree_branch=target.worktree_branch,
+            branch_deleted=branch_deleted,
+        )

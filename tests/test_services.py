@@ -12,7 +12,6 @@ from agent_harness.domain import (
     ActiveSessionExistsError,
     AgentSpec,
     CommandResult,
-    DueReminder,
     HarnessError,
     MemoryHit,
     RuntimeAdapterError,
@@ -310,22 +309,13 @@ class TestBootstrapCompilation(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = _setup_workspace(tmp)
             memory = FakeMemory(
-                reminders=[
-                    DueReminder(
-                        id="rem-1",
-                        title="Check changelog links",
-                        status="pending",
-                        deliver_at="2026-12-09T09:00:00Z",
-                        body="Run broken-link pass before tag.",
-                    )
-                ],
                 hits=[
                     MemoryHit(
-                        id="h-1",
+                        uri="memory://sessions/docs-auditor/h-1",
+                        sha256="a" * 64,
                         kind="session",
                         title="docs-auditor checkpoint (2026-12-08)",
                         tags=("docs-auditor",),
-                        path="sessions/h-1.md",
                         snippet="Verified 10 of 12 guides.",
                     )
                 ],
@@ -343,8 +333,7 @@ class TestBootstrapCompilation(unittest.TestCase):
                 "## Playbook",
                 "## Mounted Skills",
                 "## Canonical Context Files",
-                "## Due Reminders (ai-memory)",
-                "## Latest Session Handoffs",
+                "## Latest Session Handoffs (agent-memory)",
                 "## Live Workspace Status Snapshot",
                 "## Initial Task",
             ]
@@ -355,7 +344,8 @@ class TestBootstrapCompilation(unittest.TestCase):
             self.assertIn("skills/audit/SKILL.md", first.prompt)
             self.assertIn("[EXISTS] `docs/existing.md`", first.prompt)
             self.assertIn("[MISSING] `docs/missing.md`", first.prompt)
-            self.assertIn("Check changelog links", first.prompt)
+            self.assertNotIn("## Due Reminders", first.prompt)
+            self.assertIn("memory://sessions/docs-auditor/h-1", first.prompt)
             self.assertIn("Verified 10 of 12 guides.", first.prompt)
             self.assertIn("docs-ok: 12 files", first.prompt)
             self.assertIn("Audit README links.", first.prompt)
@@ -390,8 +380,7 @@ class TestBootstrapCompilation(unittest.TestCase):
             with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
                 root = _setup_workspace(tmp)
                 memory = FakeMemory(
-                    due_error=HarnessError("memory db locked"),
-                    recall_error=HarnessError("fts index unavailable"),
+                    search_error=HarnessError("fts index unavailable"),
                 )
                 service, _, _, _, _, _ = _build_service(
                     root,
@@ -399,9 +388,8 @@ class TestBootstrapCompilation(unittest.TestCase):
                     runner=FakeCommandRunner(cmd_result),
                 )
                 compiled = service.compile_bootstrap("docs-auditor")
-                self.assertEqual(len(compiled.warnings), 3)
+                self.assertEqual(len(compiled.warnings), 2)
                 self.assertIn("WARNING:", compiled.prompt)
-                self.assertIn("memory db locked", compiled.prompt)
                 self.assertIn("fts index unavailable", compiled.prompt)
                 self.assertIn(expected_fragment, compiled.prompt)
                 self.assertNotIn("## Initial Task", compiled.prompt)
@@ -444,18 +432,25 @@ class TestCheckpoint(unittest.TestCase):
             )
 
             self.assertTrue(res.scrubbed)
-            self.assertEqual(res.handoff_id, "2026-12-09t121000z-docs-auditor-ckpt-001")
+            self.assertEqual(
+                res.handoff_id,
+                f"memory://sessions/docs-auditor/2026-12-09t121000z-docs-auditor-ckpt-001#sha256={1:064x}",
+            )
             self.assertEqual(res.session_id, spawned.record.session_id)
 
             self.assertEqual(len(memory.saved_notes), 1)
             saved_note = memory.saved_notes[0]
+            self.assertEqual(
+                saved_note.uri,
+                "memory://sessions/docs-auditor/2026-12-09t121000z-docs-auditor-ckpt-001",
+            )
             self.assertEqual(saved_note.title, "docs-auditor checkpoint 2026-12-09T12:10:00Z")
             self.assertNotIn(raw_secret, saved_note.body)
             self.assertNotIn(raw_gh, saved_note.body)
             self.assertIn("[REDACTED:API_KEY]", saved_note.body)
             self.assertIn("[REDACTED:GITHUB_TOKEN]", saved_note.body)
             self.assertIn("- Re-run validation", saved_note.body)
-            self.assertEqual(saved_note.source_agent, "docs-auditor")
+            self.assertEqual(saved_note.author, "cell:workstation/docs-auditor")
 
             updated = sessions.get_session(spawned.record.session_id)
             assert updated is not None

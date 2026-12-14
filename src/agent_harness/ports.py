@@ -13,9 +13,11 @@ from agent_harness.domain import (
     BusEnvelopeView,
     BusLeaseGrant,
     CommandResult,
-    DueReminder,
     GuardrailReport,
+    HumanDeliveryRecord,
+    MemoryDocument,
     MemoryHit,
+    MemoryPutReceipt,
     PauseState,
     RuntimeHandle,
     RuntimeState,
@@ -65,32 +67,57 @@ class RuntimePort(Protocol):
 
 
 class MemoryPort(Protocol):
-    """Interfaces with long-term session memory and due reminders."""
+    """Interfaces with pure Data-Plane agent-memory (no reminders or scheduler)."""
 
-    def due(self) -> list[DueReminder]: ...
+    def search(
+        self,
+        query: str,
+        *,
+        limit: int,
+        read_scopes: tuple[str, ...],
+        namespace: str | None = None,
+        kind: str | None = None,
+        tags: tuple[str, ...] = (),
+    ) -> list[MemoryHit]: ...
 
-    def recall_sessions(self, query: str, limit: int) -> list[MemoryHit]: ...
-
-    def remember_session(
+    def put(
         self,
         *,
+        uri: str,
+        kind: str,
         title: str,
         body: str,
-        tags: tuple[str, ...],
-        source_agent: str,
-        note_id: str | None = None,
-    ) -> str: ...
+        author: str,
+        write_scopes: tuple[str, ...],
+        tags: tuple[str, ...] = (),
+        trace_id: str = "",
+        envelope_id: str = "",
+        source_uris: tuple[str, ...] = (),
+        create_only: bool = False,
+    ) -> MemoryPutReceipt: ...
 
-    def remind(
+    def get(
+        self,
+        uri: str,
+        *,
+        read_scopes: tuple[str, ...],
+        expected_sha256: str | None = None,
+    ) -> MemoryDocument: ...
+
+
+class HumanNotifierPort(Protocol):
+    """Crash-safe idempotent human alert delivery port (backlog 2.C)."""
+
+    def deliver(
         self,
         *,
-        message_id: str,
+        idempotency_key: str,
         title: str,
         body: str,
-        deliver_in: str,
-        tags: tuple[str, ...],
-        source_agent: str,
-    ) -> str: ...
+        metadata: tuple[tuple[str, str], ...] = (),
+    ) -> HumanDeliveryRecord: ...
+
+    def list_deliveries(self, *, limit: int = 50) -> list[HumanDeliveryRecord]: ...
 
 
 class KillSwitchPort(Protocol):
@@ -98,13 +125,7 @@ class KillSwitchPort(Protocol):
 
     def check(self, agent_id: str | None = None) -> PauseState: ...
 
-    def pause(
-        self,
-        *,
-        agent_id: str | None,
-        reason: str,
-        paused_at: str,
-    ) -> PauseState: ...
+    def pause(self, *, agent_id: str | None, reason: str, paused_at: str) -> PauseState: ...
 
     def resume(self, *, agent_id: str | None) -> bool: ...
 
@@ -114,12 +135,7 @@ class AuditLogPort(Protocol):
 
     def append(self, event: AuditEvent) -> None: ...
 
-    def tail(
-        self,
-        *,
-        agent_id: str | None = None,
-        limit: int = 20,
-    ) -> list[AuditEvent]: ...
+    def tail(self, *, agent_id: str | None = None, limit: int = 20) -> list[AuditEvent]: ...
 
 
 class SandboxPort(Protocol):
@@ -131,12 +147,7 @@ class SandboxPort(Protocol):
 class GuardrailPort(Protocol):
     """Scans outbound text for secrets/forbidden terms and scrubs secrets."""
 
-    def check_text(
-        self,
-        text: str,
-        spec: AgentSpec,
-        workspace_root: Path,
-    ) -> GuardrailReport: ...
+    def check_text(self, text: str, spec: AgentSpec, workspace_root: Path) -> GuardrailReport: ...
 
     def scrub_secrets(self, text: str) -> str: ...
 
@@ -144,12 +155,7 @@ class GuardrailPort(Protocol):
 class CommandRunnerPort(Protocol):
     """Executes shell=False argv commands with explicit timeout."""
 
-    def run(
-        self,
-        argv: tuple[str, ...],
-        cwd: Path,
-        timeout_seconds: int,
-    ) -> CommandResult: ...
+    def run(self, argv: tuple[str, ...], cwd: Path, timeout_seconds: int) -> CommandResult: ...
 
 
 class ClockPort(Protocol):
@@ -167,21 +173,9 @@ class IdGenPort(Protocol):
 class BusPort(Protocol):
     """Interfaces with agent-bus for discovery, fenced leases, and causal envelopes."""
 
-    def register_cell(
-        self,
-        *,
-        cell_id: str,
-        driver: str,
-        capabilities: tuple[str, ...],
-        ttl_seconds: int,
-    ) -> str: ...
+    def register_cell(self, *, cell_id: str, driver: str, capabilities: tuple[str, ...], ttl_seconds: int) -> str: ...
 
-    def heartbeat_cell(
-        self,
-        *,
-        cell_id: str,
-        ttl_seconds: int,
-    ) -> str: ...
+    def heartbeat_cell(self, *, cell_id: str, ttl_seconds: int) -> str: ...
 
     def claim(
         self,
@@ -189,31 +183,14 @@ class BusPort(Protocol):
         actor_id: str,
         capabilities: tuple[str, ...],
         lease_seconds: int,
+        envelope_id: str | None = None,
     ) -> BusEnvelopeView | None: ...
 
-    def extend_claim(
-        self,
-        *,
-        envelope_id: str,
-        actor_id: str,
-        lease_seconds: int,
-    ) -> BusEnvelopeView: ...
+    def extend_claim(self, *, envelope_id: str, actor_id: str, lease_seconds: int) -> BusEnvelopeView: ...
 
-    def ack(
-        self,
-        *,
-        envelope_id: str,
-        actor_id: str,
-    ) -> BusEnvelopeView: ...
+    def ack(self, *, envelope_id: str, actor_id: str) -> BusEnvelopeView: ...
 
-    def nack(
-        self,
-        *,
-        envelope_id: str,
-        actor_id: str,
-        requeue: bool = True,
-        reason: str = "",
-    ) -> BusEnvelopeView: ...
+    def nack(self, *, envelope_id: str, actor_id: str, requeue: bool = True, reason: str = "") -> BusEnvelopeView: ...
 
     def publish(
         self,
@@ -232,7 +209,17 @@ class BusPort(Protocol):
         tokens_out: int = 0,
         cost_usd: float = 0.0,
         tool_calls: tuple[str, ...] = (),
+        ttl_hops: int | None = None,
+        max_cost_usd: float = 0.0,
     ) -> BusEnvelopeView: ...
+
+    def list_envelopes(
+        self,
+        *,
+        status: str | None = None,
+        to: str | None = None,
+        limit: int = 50,
+    ) -> list[BusEnvelopeView]: ...
 
     def acquire_lease(
         self,
@@ -245,17 +232,6 @@ class BusPort(Protocol):
         enqueue_on_block: bool = True,
     ) -> BusLeaseGrant: ...
 
-    def renew_lease(
-        self,
-        *,
-        lease_id: str,
-        holder: str,
-        ttl_seconds: int = 300,
-    ) -> BusLeaseGrant: ...
+    def renew_lease(self, *, lease_id: str, holder: str, ttl_seconds: int = 300) -> BusLeaseGrant: ...
 
-    def release_lease(
-        self,
-        *,
-        lease_id: str,
-        holder: str,
-    ) -> bool: ...
+    def release_lease(self, *, lease_id: str, holder: str) -> bool: ...

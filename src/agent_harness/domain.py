@@ -31,13 +31,35 @@ VALID_LOOP_ON_SIGNAL: frozenset[str] = frozenset({"notify", "dispatch"})
 VALID_WORKSPACE_STRATEGIES: frozenset[str] = frozenset({"none", "in_place", "git_worktree"})
 VALID_RESOURCE_LEASE_MODES: frozenset[str] = frozenset({"READ", "WRITE"})
 AGENT_ID_RE: re.Pattern[str] = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,63}\Z")
-DURATION_RE: re.Pattern[str] = re.compile(r"\A\d+[mhdw]\Z")
+_MEMORY_SEGMENT_RE: re.Pattern[str] = re.compile(r"\A[a-z0-9][a-z0-9._-]{0,63}\Z")
 BUS_TOKEN_RE: re.Pattern[str] = re.compile(r"\A[a-z0-9][a-z0-9._-]{0,63}\Z")
 BUS_DEST_PATTERN_RE: re.Pattern[str] = re.compile(
     r"\A(?:cell:[a-z0-9][a-z0-9._-]{0,63}/[a-z0-9][a-z0-9._-]{0,63}(?:\*)?|"
     r"(?:role|topic):[a-z0-9][a-z0-9._-]{0,94}(?:\*)?)\Z"
 )
 RESOURCE_ID_RE: re.Pattern[str] = re.compile(r"\A[a-z0-9][a-z0-9._:/-]{0,191}\Z")
+
+
+def validate_memory_scope(raw: str) -> str:
+    """Validate an agent-memory scope pattern (memory://*, memory://<prefix>/*, or exact URI)."""
+    if not isinstance(raw, str) or not raw or len(raw) > 256:
+        raise SpecValidationError(f"Invalid memory scope {raw!r}: must be 1..256 chars.")
+    if any(ch.isspace() or ch in {"\x00", "\\", "%", "#", "?"} for ch in raw):
+        raise SpecValidationError(f"Invalid memory scope {raw!r}: forbidden character.")
+    if raw == "memory://*":
+        return raw
+    if not raw.startswith("memory://"):
+        raise SpecValidationError(f"Invalid memory scope {raw!r}: must start with 'memory://'.")
+    rest = raw[len("memory://") :]
+    if rest.endswith("/*"):
+        segs = rest[:-2].split("/")
+        if not rest[:-2] or any(s in {"", ".", ".."} or s.lower().endswith(".md") or not _MEMORY_SEGMENT_RE.fullmatch(s) for s in segs):
+            raise SpecValidationError(f"Invalid memory scope prefix {raw!r}.")
+        return raw
+    segs = rest.split("/")
+    if len(segs) < 2 or any(s in {"", ".", ".."} or s.lower().endswith(".md") or not _MEMORY_SEGMENT_RE.fullmatch(s) for s in segs):
+        raise SpecValidationError(f"Invalid canonical memory URI scope {raw!r}.")
+    return raw
 
 
 def parse_pool_spec(raw: str) -> tuple[str, int]:
@@ -182,6 +204,10 @@ class GuardrailBlockedError(HarnessError):
     """Raised fail-closed when outbound emission fails secret or forbidden-term guardrails."""
 
 
+def _is_int_min(val: object, minimum: int) -> bool:
+    return not isinstance(val, bool) and isinstance(val, int) and val >= minimum
+
+
 @dataclass(frozen=True)
 class AgentSpec:
     """Declarative specification for a managed agent loaded from agent.toml."""
@@ -201,6 +227,9 @@ class AgentSpec:
     memory_tags: tuple[str, ...] = ()
     memory_recall_query: str = ""
     memory_recall_limit: int = 3
+    memory_read_scopes: tuple[str, ...] = ()
+    memory_write_scopes: tuple[str, ...] = ()
+    memory_rag_enabled: bool = False
     sandbox_policy: SandboxPolicy = "none"
     sandbox_project_dir: str = ""
     sandbox_justification: str = ""
@@ -213,9 +242,11 @@ class AgentSpec:
     loop_signal_mode: LoopSignalMode = "exit_code"
     loop_signal_exit_codes: tuple[int, ...] = (10,)
     loop_on_signal: LoopOnSignal = "notify"
-    loop_remind_in: str = "0m"
+    loop_notify_to: str = "role:human.approver"
     manifest_path: str = ""
     loop_dispatch_to: str = ""
+    loop_dispatch_ttl_hops: int | None = None
+    loop_dispatch_max_cost_usd: float | None = None
     bus_node_id: str = "workstation"
     bus_capabilities: tuple[str, ...] = ()
     bus_subscribes: tuple[str, ...] = ()
@@ -230,35 +261,35 @@ class AgentSpec:
     budget_max_runs_per_day: int | None = None
     budget_max_cost_usd_per_day: float | None = None
 
+    def effective_memory_read_scopes(self) -> tuple[str, ...]:
+        """Return explicit memory_read_scopes or deterministic session/namespace defaults."""
+        if self.memory_read_scopes:
+            return self.memory_read_scopes
+        scopes = [f"memory://sessions/{self.id}/*"]
+        ns = self.memory_namespace.strip().lower()
+        if ns and ns != "sessions" and not ns.endswith(".md") and _MEMORY_SEGMENT_RE.fullmatch(ns):
+            extra = f"memory://{ns}/*"
+            if extra not in scopes:
+                scopes.append(extra)
+        return tuple(scopes)
+
+    def effective_memory_write_scopes(self) -> tuple[str, ...]:
+        """Return explicit memory_write_scopes or deterministic session write default."""
+        return self.memory_write_scopes or (f"memory://sessions/{self.id}/*",)
+
     def validate(self, workspace_root: Path) -> None:
         """Validate all manifest invariants against workspace_root."""
         errors: list[str] = []
 
         if not isinstance(self.id, str) or not AGENT_ID_RE.fullmatch(self.id):
-            errors.append(
-                f"agent.id {self.id!r} must match {AGENT_ID_RE.pattern!r}."
-            )
-        if not isinstance(self.name, str) or not self.name.strip():
-            errors.append("agent.name must be a non-empty string.")
-        if not isinstance(self.role, str) or not self.role.strip():
-            errors.append("agent.role must be a non-empty string.")
-        if not isinstance(self.model_tier, str) or not self.model_tier.strip():
-            errors.append("agent.model_tier must be a non-empty string.")
+            errors.append(f"agent.id {self.id!r} must match {AGENT_ID_RE.pattern!r}.")
+        for fname, fval in (("agent.name", self.name), ("agent.role", self.role), ("agent.model_tier", self.model_tier)):
+            if not isinstance(fval, str) or not fval.strip():
+                errors.append(f"{fname} must be a non-empty string.")
 
-        self._validate_required_file(
-            field_name="instructions.playbook",
-            raw_path=self.playbook,
-            workspace_root=workspace_root,
-            errors=errors,
-        )
-
+        self._validate_required_file(field_name="instructions.playbook", raw_path=self.playbook, workspace_root=workspace_root, errors=errors)
         for idx, skill in enumerate(self.skills):
-            self._validate_required_file(
-                field_name=f"instructions.skills[{idx}]",
-                raw_path=skill,
-                workspace_root=workspace_root,
-                errors=errors,
-            )
+            self._validate_required_file(field_name=f"instructions.skills[{idx}]", raw_path=skill, workspace_root=workspace_root, errors=errors)
 
         for idx, ctx in enumerate(self.context_files):
             if not isinstance(ctx, str) or not ctx.strip():
@@ -274,13 +305,9 @@ class AgentSpec:
         elif self.status_command:
             for idx, part in enumerate(self.status_command):
                 if not isinstance(part, str) or not part.strip():
-                    errors.append(
-                        f"instructions.status_command[{idx}] must be a non-empty string."
-                    )
+                    errors.append(f"instructions.status_command[{idx}] must be a non-empty string.")
                 elif "\x00" in part:
-                    errors.append(
-                        f"instructions.status_command[{idx}] contains NUL byte."
-                    )
+                    errors.append(f"instructions.status_command[{idx}] contains NUL byte.")
             first = self.status_command[0]
             if isinstance(first, str) and "\x00" not in first and "/" in first:
                 try:
@@ -288,55 +315,35 @@ class AgentSpec:
                 except SpecValidationError as exc:
                     errors.append(f"instructions.status_command[0]: {exc}")
 
-        if (
-            isinstance(self.status_timeout_seconds, bool)
-            or not isinstance(self.status_timeout_seconds, int)
-            or self.status_timeout_seconds <= 0
-        ):
+        if not _is_int_min(self.status_timeout_seconds, 1):
             errors.append("instructions.status_timeout_seconds must be a positive integer.")
 
-        if (
-            isinstance(self.memory_recall_limit, bool)
-            or not isinstance(self.memory_recall_limit, int)
-            or self.memory_recall_limit < 0
-        ):
+        if not _is_int_min(self.memory_recall_limit, 0):
             errors.append("memory.recall_limit must be an integer >= 0.")
+        for field_label, scopes in (("memory.read_scopes", self.memory_read_scopes), ("memory.write_scopes", self.memory_write_scopes)):
+            for idx, pat in enumerate(scopes):
+                try:
+                    validate_memory_scope(pat)
+                except SpecValidationError as exc:
+                    errors.append(f"{field_label}[{idx}]: {exc}")
+        if not isinstance(self.memory_rag_enabled, bool):
+            errors.append("memory.rag_enabled must be a boolean.")
 
         if self.sandbox_policy not in VALID_SANDBOX_POLICIES:
-            errors.append(
-                f"sandbox.policy {self.sandbox_policy!r} must be one of "
-                f"{sorted(VALID_SANDBOX_POLICIES)}."
-            )
-        elif self.sandbox_policy == "host_exception":
-            if not isinstance(self.sandbox_justification, str) or not self.sandbox_justification.strip():
-                errors.append(
-                    "sandbox.justification is required when sandbox.policy is 'host_exception'."
-                )
-        elif self.sandbox_policy == "docker_sandbox":
-            if not isinstance(self.sandbox_project_dir, str) or not self.sandbox_project_dir.strip():
-                errors.append(
-                    "sandbox.project_dir is required when sandbox.policy is 'docker_sandbox'."
-                )
-            else:
-                try:
-                    resolve_workspace_path(workspace_root, self.sandbox_project_dir)
-                except SpecValidationError as exc:
-                    errors.append(f"sandbox.project_dir: {exc}")
+            errors.append(f"sandbox.policy {self.sandbox_policy!r} must be one of {sorted(VALID_SANDBOX_POLICIES)}.")
+        elif self.sandbox_policy == "host_exception" and (not isinstance(self.sandbox_justification, str) or not self.sandbox_justification.strip()):
+            errors.append("sandbox.justification is required when sandbox.policy is 'host_exception'.")
+        elif self.sandbox_policy == "docker_sandbox" and (not isinstance(self.sandbox_project_dir, str) or not self.sandbox_project_dir.strip()):
+            errors.append("sandbox.project_dir is required when sandbox.policy is 'docker_sandbox'.")
 
-        if self.sandbox_project_dir and self.sandbox_policy != "docker_sandbox":
+        if self.sandbox_project_dir:
             try:
                 resolve_workspace_path(workspace_root, self.sandbox_project_dir)
             except SpecValidationError as exc:
                 errors.append(f"sandbox.project_dir: {exc}")
 
         if self.guardrails_file is not None:
-            self._validate_required_file(
-                field_name="safety.guardrails_file",
-                raw_path=self.guardrails_file,
-                workspace_root=workspace_root,
-                errors=errors,
-            )
-
+            self._validate_required_file(field_name="safety.guardrails_file", raw_path=self.guardrails_file, workspace_root=workspace_root, errors=errors)
         if self.local_guardrails_file is not None:
             if not isinstance(self.local_guardrails_file, str) or not self.local_guardrails_file.strip():
                 errors.append("safety.local_guardrails_file must be a non-empty string when set.")
@@ -346,22 +353,15 @@ class AgentSpec:
                 except SpecValidationError as exc:
                     errors.append(f"safety.local_guardrails_file: {exc}")
 
-        if self.max_draft_sentences is not None:
-            if (
-                isinstance(self.max_draft_sentences, bool)
-                or not isinstance(self.max_draft_sentences, int)
-                or self.max_draft_sentences < 1
-            ):
-                errors.append("safety.max_draft_sentences must be an integer >= 1.")
+        if self.max_draft_sentences is not None and not _is_int_min(self.max_draft_sentences, 1):
+            errors.append("safety.max_draft_sentences must be an integer >= 1.")
 
         if not isinstance(self.loop_tick_command, tuple):
             errors.append("loop.tick_command must be a tuple of non-empty strings.")
         elif self.loop_tick_command:
             for idx, part in enumerate(self.loop_tick_command):
                 if not isinstance(part, str) or not part.strip():
-                    errors.append(
-                        f"loop.tick_command[{idx}] must be a non-empty string."
-                    )
+                    errors.append(f"loop.tick_command[{idx}] must be a non-empty string.")
                 elif "\x00" in part:
                     errors.append(f"loop.tick_command[{idx}] contains NUL byte.")
             first = self.loop_tick_command[0]
@@ -371,132 +371,66 @@ class AgentSpec:
                 except SpecValidationError as exc:
                     errors.append(f"loop.tick_command[0]: {exc}")
 
-        if (
-            isinstance(self.loop_timeout_seconds, bool)
-            or not isinstance(self.loop_timeout_seconds, int)
-            or self.loop_timeout_seconds <= 0
-        ):
+        if not _is_int_min(self.loop_timeout_seconds, 1):
             errors.append("loop.timeout_seconds must be a positive integer.")
-
         if self.loop_signal_mode not in VALID_LOOP_SIGNAL_MODES:
-            errors.append(
-                f"loop.signal_mode {self.loop_signal_mode!r} must be one of "
-                f"{sorted(VALID_LOOP_SIGNAL_MODES)}."
-            )
-
+            errors.append(f"loop.signal_mode {self.loop_signal_mode!r} must be one of {sorted(VALID_LOOP_SIGNAL_MODES)}.")
         if not isinstance(self.loop_signal_exit_codes, tuple):
             errors.append("loop.signal_exit_codes must be a tuple of integers (1..255).")
         else:
             for idx, code in enumerate(self.loop_signal_exit_codes):
                 if isinstance(code, bool) or not isinstance(code, int) or not (1 <= code <= 255):
-                    errors.append(
-                        f"loop.signal_exit_codes[{idx}] must be an integer between 1 and 255."
-                    )
-
+                    errors.append(f"loop.signal_exit_codes[{idx}] must be an integer between 1 and 255.")
         if self.loop_on_signal not in VALID_LOOP_ON_SIGNAL:
-            errors.append(
-                f"loop.on_signal {self.loop_on_signal!r} must be one of "
-                f"{sorted(VALID_LOOP_ON_SIGNAL)}."
-            )
-
-        if not isinstance(self.loop_remind_in, str) or not DURATION_RE.fullmatch(
-            self.loop_remind_in.strip().lower()
-        ):
-            errors.append("loop.remind_in must be a duration like 0m, 30m, 4h, 7d, or 2w.")
-
+            errors.append(f"loop.on_signal {self.loop_on_signal!r} must be one of {sorted(VALID_LOOP_ON_SIGNAL)}.")
+        if not isinstance(self.loop_notify_to, str) or "*" in self.loop_notify_to or not BUS_DEST_PATTERN_RE.fullmatch(self.loop_notify_to.strip()):
+            errors.append("loop.notify_to must be an exact bus destination (cell:*, role:*, or topic:* without '*').")
+        if self.loop_dispatch_ttl_hops is not None and (isinstance(self.loop_dispatch_ttl_hops, bool) or not isinstance(self.loop_dispatch_ttl_hops, int) or not (1 <= self.loop_dispatch_ttl_hops <= 32)):
+            errors.append("loop.dispatch_ttl_hops must be an integer in 1..32.")
+        if self.loop_dispatch_max_cost_usd is not None and (isinstance(self.loop_dispatch_max_cost_usd, bool) or not isinstance(self.loop_dispatch_max_cost_usd, (int, float)) or self.loop_dispatch_max_cost_usd < 0.0):
+            errors.append("loop.dispatch_max_cost_usd must be a number >= 0.0.")
         if self.loop_on_signal == "dispatch":
-            if not isinstance(self.loop_dispatch_to, str) or not BUS_DEST_PATTERN_RE.fullmatch(
-                self.loop_dispatch_to.strip()
-            ):
-                errors.append(
-                    "loop.dispatch_to must be a valid bus destination (cell:*, role:*, or topic:*) "
-                    "when loop.on_signal is 'dispatch'."
-                )
-        elif self.loop_dispatch_to:
-            if not isinstance(self.loop_dispatch_to, str) or not BUS_DEST_PATTERN_RE.fullmatch(
-                self.loop_dispatch_to.strip()
-            ):
-                errors.append("loop.dispatch_to must be a valid bus destination when set.")
+            if not isinstance(self.loop_dispatch_to, str) or not BUS_DEST_PATTERN_RE.fullmatch(self.loop_dispatch_to.strip()):
+                errors.append("loop.dispatch_to must be a valid bus destination (cell:*, role:*, or topic:*) when loop.on_signal is 'dispatch'.")
+        elif self.loop_dispatch_to and (not isinstance(self.loop_dispatch_to, str) or not BUS_DEST_PATTERN_RE.fullmatch(self.loop_dispatch_to.strip())):
+            errors.append("loop.dispatch_to must be a valid bus destination when set.")
 
-        if not isinstance(self.bus_node_id, str) or not BUS_TOKEN_RE.fullmatch(
-            self.bus_node_id.strip()
-        ):
+        if not isinstance(self.bus_node_id, str) or not BUS_TOKEN_RE.fullmatch(self.bus_node_id.strip()):
             errors.append(f"bus.node_id {self.bus_node_id!r} must match {BUS_TOKEN_RE.pattern!r}.")
-
         for idx, cap in enumerate(self.bus_capabilities):
             if not isinstance(cap, str) or not BUS_TOKEN_RE.fullmatch(cap.strip()):
                 errors.append(f"bus.capabilities[{idx}] {cap!r} is invalid.")
-
         for idx, sub in enumerate(self.bus_subscribes):
             if not isinstance(sub, str) or not BUS_DEST_PATTERN_RE.fullmatch(sub.strip()):
                 errors.append(f"bus.subscribes[{idx}] {sub!r} is invalid.")
-
         for idx, dst in enumerate(self.bus_emits_allowed):
             if not isinstance(dst, str) or not BUS_DEST_PATTERN_RE.fullmatch(dst.strip()):
                 errors.append(f"bus.emits_allowed[{idx}] {dst!r} is invalid.")
-
-        if (
-            isinstance(self.bus_claim_lease_seconds, bool)
-            or not isinstance(self.bus_claim_lease_seconds, int)
-            or self.bus_claim_lease_seconds <= 0
-        ):
+        if not _is_int_min(self.bus_claim_lease_seconds, 1):
             errors.append("bus.claim_lease_seconds must be a positive integer.")
-
-        if (
-            isinstance(self.bus_discovery_ttl_seconds, bool)
-            or not isinstance(self.bus_discovery_ttl_seconds, int)
-            or self.bus_discovery_ttl_seconds <= 0
-        ):
+        if not _is_int_min(self.bus_discovery_ttl_seconds, 1):
             errors.append("bus.discovery_ttl_seconds must be a positive integer.")
 
         if self.workspace_strategy not in VALID_WORKSPACE_STRATEGIES:
-            errors.append(
-                f"resources.workspace_strategy {self.workspace_strategy!r} must be one of "
-                f"{sorted(VALID_WORKSPACE_STRATEGIES)}."
-            )
-
+            errors.append(f"resources.workspace_strategy {self.workspace_strategy!r} must be one of {sorted(VALID_WORKSPACE_STRATEGIES)}.")
         if self.lease_mode not in VALID_RESOURCE_LEASE_MODES:
-            errors.append(
-                f"resources.lease_mode {self.lease_mode!r} must be one of "
-                f"{sorted(VALID_RESOURCE_LEASE_MODES)}."
-            )
+            errors.append(f"resources.lease_mode {self.lease_mode!r} must be one of {sorted(VALID_RESOURCE_LEASE_MODES)}.")
         elif self.workspace_strategy == "git_worktree" and self.lease_mode != "WRITE":
             errors.append("resources.workspace_strategy='git_worktree' requires lease_mode='WRITE'.")
-
-        if self.fenced_resource:
-            if not isinstance(self.fenced_resource, str) or not RESOURCE_ID_RE.fullmatch(
-                self.fenced_resource.strip()
-            ):
-                errors.append(f"resources.fenced_resource {self.fenced_resource!r} is invalid.")
-
-        if (
-            isinstance(self.lease_ttl_seconds, bool)
-            or not isinstance(self.lease_ttl_seconds, int)
-            or self.lease_ttl_seconds <= 0
-        ):
+        if self.fenced_resource and (not isinstance(self.fenced_resource, str) or not RESOURCE_ID_RE.fullmatch(self.fenced_resource.strip())):
+            errors.append(f"resources.fenced_resource {self.fenced_resource!r} is invalid.")
+        if not _is_int_min(self.lease_ttl_seconds, 1):
             errors.append("resources.lease_ttl_seconds must be a positive integer.")
-
         for idx, pool in enumerate(self.required_pools):
             try:
                 parse_pool_spec(pool)
             except SpecValidationError as exc:
                 errors.append(f"resources.required_pools[{idx}]: {exc}")
 
-        if self.budget_max_runs_per_day is not None:
-            if (
-                isinstance(self.budget_max_runs_per_day, bool)
-                or not isinstance(self.budget_max_runs_per_day, int)
-                or self.budget_max_runs_per_day < 1
-            ):
-                errors.append("budget.max_runs_per_day must be an integer >= 1.")
-
-        if self.budget_max_cost_usd_per_day is not None:
-            if (
-                isinstance(self.budget_max_cost_usd_per_day, bool)
-                or not isinstance(self.budget_max_cost_usd_per_day, (int, float))
-                or self.budget_max_cost_usd_per_day <= 0.0
-            ):
-                errors.append("budget.max_cost_usd_per_day must be a number > 0.")
+        if self.budget_max_runs_per_day is not None and not _is_int_min(self.budget_max_runs_per_day, 1):
+            errors.append("budget.max_runs_per_day must be an integer >= 1.")
+        if self.budget_max_cost_usd_per_day is not None and (isinstance(self.budget_max_cost_usd_per_day, bool) or not isinstance(self.budget_max_cost_usd_per_day, (int, float)) or self.budget_max_cost_usd_per_day <= 0.0):
+            errors.append("budget.max_cost_usd_per_day must be a number > 0.")
 
         if errors:
             label = self.id or self.manifest_path or "<unknown>"
@@ -606,30 +540,40 @@ class RuntimeState:
 
 
 @dataclass(frozen=True)
-class DueReminder:
-    """Due reminder returned by MemoryPort.due."""
-
-    id: str
-    title: str
-    status: str
-    deliver_at: str
-    source_agent: str = ""
-    tags: tuple[str, ...] = ()
-    path: str = ""
-    body: str = ""
-
-
-@dataclass(frozen=True)
 class MemoryHit:
-    """Session handoff recall hit returned by MemoryPort.recall_sessions."""
+    """Scoped search hit returned by MemoryPort.search."""
 
-    id: str
+    uri: str
+    sha256: str
     kind: str
     title: str
     tags: tuple[str, ...]
-    path: str
     snippet: str
     score: float = 0.0
+
+
+@dataclass(frozen=True)
+class MemoryPutReceipt:
+    """Receipt returned by MemoryPort.put."""
+
+    uri: str
+    sha256: str
+    claim_check: str
+    created: bool = True
+    redactions_applied: int = 0
+
+
+@dataclass(frozen=True)
+class MemoryDocument:
+    """Document returned by MemoryPort.get."""
+
+    uri: str
+    sha256: str
+    kind: str
+    title: str
+    body: str
+    tags: tuple[str, ...] = ()
+    author: str = ""
 
 
 @dataclass(frozen=True)
@@ -766,6 +710,7 @@ class BusEnvelopeView:
     claim_expires_at: str | None = None
     fencing_resource: str = ""
     fencing_epoch: int | None = None
+    claimed_by: str | None = None
 
 
 @dataclass(frozen=True)
@@ -820,3 +765,39 @@ class EmitResult:
     envelope: BusEnvelopeView
     acked_envelope_id: str | None
     released_leases: bool
+
+
+@dataclass(frozen=True)
+class HumanDeliveryRecord:
+    """Write-ahead idempotent human notification delivery record (2.C)."""
+
+    idempotency_key: str
+    title: str
+    body: str
+    backend: str
+    delivered_at: str
+    duplicate: bool = False
+    metadata: tuple[tuple[str, str], ...] = ()
+
+
+@dataclass(frozen=True)
+class HumanDecisionResult:
+    """Outcome of HarnessService.human_decide."""
+
+    envelope_id: str
+    ack_envelope_id: str
+    actor_id: str
+    decision: Literal["approved", "rejected"]
+    to: str
+    note: str
+
+
+@dataclass(frozen=True)
+class PruneWorktreeResult:
+    """Outcome of HarnessService.prune_worktree."""
+
+    agent_id: str
+    session_id: str
+    worktree_path: str
+    worktree_branch: str | None
+    branch_deleted: bool

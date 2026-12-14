@@ -19,7 +19,7 @@ from unittest import mock
 
 from agent_harness.adapters.command_runner import SubprocessCommandRunner
 from agent_harness.adapters.guardrails_regex import RegexGuardrails
-from agent_harness.adapters.memory_cli import AiMemoryCliAdapter
+from agent_harness.adapters.memory_cli import AgentMemoryCliAdapter
 from agent_harness.adapters.registry_toml import TomlAgentRegistry
 from agent_harness.adapters.runtime_antigravity import AntigravityRuntimeAdapter
 from agent_harness.adapters.sandbox_cli import SandboxCliAdapter
@@ -54,7 +54,7 @@ def _find_peer_bin(name: str, env_var: str) -> Path | None:
     return Path(hit).resolve() if hit else None
 
 
-AI_MEMORY_BIN = _find_peer_bin("ai-memory", "AI_MEMORY_BIN")
+AGENT_MEMORY_BIN = _find_peer_bin("agent-memory", "AGENT_MEMORY_BIN")
 
 
 def _unused_loopback_port() -> int:
@@ -509,119 +509,107 @@ class TestAntigravityRuntimeAdapter(unittest.TestCase):
             AntigravityRuntimeAdapter(address="127.0.0.1:8080", csrf_token="").get_state("c1")
 
 
-class TestAiMemoryCliAdapter(unittest.TestCase):
-    """C8: Real subprocess round-trip against modules/ai-memory/bin/ai-memory in temp dir."""
+class TestAgentMemoryCliAdapter(unittest.TestCase):
+    """H4-1: Real subprocess round-trip against agent-memory/bin/agent-memory in isolated vault."""
 
-    def test_round_trip_remember_recall_and_due_in_isolated_temp_dir(self) -> None:
-        if AI_MEMORY_BIN is None:
-            self.skipTest("ai-memory binary not installed; set AI_MEMORY_BIN or clone sibling ai-memory repo")
-        self.assertTrue(AI_MEMORY_BIN.is_file(), f"Missing {AI_MEMORY_BIN}")
+    def test_round_trip_put_get_search_and_scope_acl(self) -> None:
+        assert AGENT_MEMORY_BIN is not None, "Missing agent-memory/bin/agent-memory"
+        self.assertTrue(AGENT_MEMORY_BIN.is_file(), f"Missing {AGENT_MEMORY_BIN}")
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
-            memory_dir = tmp_path / "memory"
-            db_path = tmp_path / "var" / "memory.sqlite"
-            adapter = AiMemoryCliAdapter(
-                binary=AI_MEMORY_BIN,
-                memory_dir=memory_dir,
-                db_path=db_path,
+            vault_path = tmp_path / "vault"
+            index_path = tmp_path / "var" / "memory.sqlite"
+            adapter = AgentMemoryCliAdapter(
+                binary=AGENT_MEMORY_BIN,
+                vault_path=vault_path,
+                index_path=index_path,
                 timeout_seconds=15,
             )
 
-            # Empty isolated store returns no due reminders.
-            self.assertEqual(adapter.due(), [])
+            # Empty isolated store returns no search hits.
+            self.assertEqual(adapter.search("anything", limit=5, read_scopes=("memory://sessions/*",)), [])
 
-            # Schedule a due reminder via real ai-memory CLI into the isolated temp dir.
-            sched = subprocess.run(
-                [
-                    str(AI_MEMORY_BIN),
-                    "--memory-dir",
-                    str(memory_dir),
-                    "--db-path",
-                    str(db_path),
-                    "remind",
-                    "--title",
-                    "Verify release candidate",
-                    "--body",
-                    "Confirm checksum report.",
-                    "--at",
-                    "2020-01-01T00:00:00+00:00",
-                    "--tags",
-                    "release-triage",
-                    "--id",
-                    "rem-synth-001",
-                ],
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            self.assertIn("rem-synth-001", sched.stdout)
-
-            due_items = adapter.due()
-            self.assertEqual(len(due_items), 1)
-            self.assertEqual(due_items[0].id, "rem-synth-001")
-            self.assertEqual(due_items[0].title, "Verify release candidate")
-
-            # Remember a session handoff (including leading dash & multiline content).
-            saved_id = adapter.remember_session(
-                title="release-triage checkpoint 2026-12-09",
-                body="--verified checksums\nUnique marker: xylophonequartz991.\n",
+            # Put a session handoff (including leading dash, multiline body, and secret scrubbing).
+            secret = "sk-proj-" + "AdapterSecretToken987654321"
+            receipt = adapter.put(
+                uri="memory://sessions/release-triage/sess-handoff-synth-1",
+                kind="session",
+                title="--leading dash release-triage checkpoint",
+                body=f"--verified checksums {secret}\nUnique marker: xylophonequartz991.\n",
+                author="cell:workstation/release-triage",
+                write_scopes=("memory://sessions/release-triage/*",),
                 tags=("release-triage", "checkpoint"),
-                source_agent="release-triage",
-                note_id="sess-handoff-synth-1",
+                trace_id="trace-synth-1",
+                create_only=True,
             )
-            self.assertEqual(saved_id, "sess-handoff-synth-1")
+            self.assertEqual(receipt.uri, "memory://sessions/release-triage/sess-handoff-synth-1")
+            self.assertEqual(len(receipt.sha256), 64)
+            self.assertEqual(receipt.claim_check, f"{receipt.uri}#sha256={receipt.sha256}")
+            self.assertGreaterEqual(receipt.redactions_applied, 1)
 
-            hits = adapter.recall_sessions("xylophonequartz991", limit=3)
+            # Search with matching read scope finds the document; wrong scope finds nothing or denies.
+            hits = adapter.search(
+                "-xylophonequartz991",
+                limit=3,
+                read_scopes=("memory://sessions/release-triage/*",),
+                namespace="sessions",
+                kind="session",
+            )
             self.assertEqual(len(hits), 1)
-            self.assertEqual(hits[0].id, "sess-handoff-synth-1")
+            self.assertEqual(hits[0].uri, receipt.uri)
+            self.assertEqual(hits[0].sha256, receipt.sha256)
             self.assertEqual(hits[0].kind, "session")
 
-            # Also verify hyphenated manifest-style recall query round-trips.
-            hyphen_hits = adapter.recall_sessions("release-triage checkpoint", limit=3)
-            self.assertEqual([h.id for h in hyphen_hits], ["sess-handoff-synth-1"])
-
-            # Verify note_id=None parses generated ID via _SAVED_ID_RE and handles leading-dash title/query.
-            auto_id = adapter.remember_session(
-                title="--leading dash handoff title",
-                body="Content with marker cobaltsparrow882.\n",
-                tags=("release-triage",),
-                source_agent="release-triage",
-                note_id=None,
+            # Get verifies exact expected_sha256 and returns scrubbed body.
+            doc = adapter.get(
+                receipt.uri,
+                read_scopes=("memory://sessions/release-triage/*",),
+                expected_sha256=receipt.sha256,
             )
-            self.assertTrue(auto_id)
-            self.assertNotIn("Saved session:", auto_id)
-            dash_query_hits = adapter.recall_sessions("-cobaltsparrow882", limit=3)
-            self.assertEqual([h.id for h in dash_query_hits], [auto_id])
+            self.assertEqual(doc.sha256, receipt.sha256)
+            self.assertNotIn(secret, doc.body)
+            self.assertIn("xylophonequartz991", doc.body)
 
-            # Verify files were written only inside the isolated temp directory.
-            self.assertTrue(db_path.is_file())
-            self.assertTrue((memory_dir / "sessions").is_dir())
+            # Unauthorized scope fails closed.
+            with self.assertRaises(HarnessError):
+                adapter.get(receipt.uri, read_scopes=("memory://sessions/other/*",))
+
+            # Mismatched expected_sha256 fails closed.
+            with self.assertRaises(HarnessError):
+                adapter.get(
+                    receipt.uri,
+                    read_scopes=("memory://sessions/release-triage/*",),
+                    expected_sha256="0" * 64,
+                )
+
+            self.assertTrue(index_path.is_file())
+            self.assertTrue((vault_path / "sessions" / "release-triage").is_dir())
 
     def test_null_json_fields_and_bool_score_handled_safely(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            fake_bin = Path(tmp) / "fake-ai-memory"
+            fake_bin = Path(tmp) / "fake-agent-memory"
             fake_bin.write_text(
                 "#!/usr/bin/env python3\n"
                 "import json, os, sys\n"
                 "assert 'ANTIGRAVITY_CSRF_TOKEN' not in os.environ, 'token leaked!'\n"
-                "cmd = sys.argv[1]\n"
-                "if cmd == 'due':\n"
-                "    print(json.dumps([{'id': None, 'title': 'T', 'status': None, 'deliver_at': None, 'tags': ['a', None], 'body': None}]))\n"
-                "elif cmd == 'recall':\n"
-                "    print(json.dumps([{'id': 'x', 'kind': None, 'title': None, 'tags': None, 'path': None, 'snippet': None, 'score': True}]))\n",
+                "if 'search' in sys.argv:\n"
+                "    print(json.dumps({'hits': [{'uri': 'memory://sessions/x/1', 'sha256': None, 'kind': None, 'title': None, 'tags': ['a', None], 'snippet': None, 'score': True}]}))\n"
+                "elif 'get' in sys.argv:\n"
+                "    print(json.dumps({'meta': {'uri': None, 'sha256': 'b'*64, 'kind': None, 'title': None, 'tags': None, 'author': None}, 'body': None}))\n",
                 encoding="utf-8",
             )
             fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IXUSR)
-            adapter = AiMemoryCliAdapter(binary=fake_bin)
+            adapter = AgentMemoryCliAdapter(binary=fake_bin)
             with mock.patch.dict(os.environ, {"ANTIGRAVITY_CSRF_TOKEN": "must-strip-token"}):
-                due_res = adapter.due()
-                rec_res = adapter.recall_sessions("q", limit=2)
-            self.assertEqual(due_res[0].id, "")
-            self.assertEqual(due_res[0].body, "")
-            self.assertEqual(due_res[0].tags, ("a",))
-            self.assertEqual(rec_res[0].kind, "session")
-            self.assertEqual(rec_res[0].title, "")
-            self.assertEqual(rec_res[0].score, 0.0)
+                hits = adapter.search("q", limit=2, read_scopes=("memory://sessions/*",))
+                doc = adapter.get("memory://sessions/x/1", read_scopes=("memory://sessions/*",))
+            self.assertEqual(hits[0].uri, "memory://sessions/x/1")
+            self.assertEqual(hits[0].kind, "note")
+            self.assertEqual(hits[0].title, "")
+            self.assertEqual(hits[0].tags, ("a",))
+            self.assertEqual(hits[0].score, 0.0)
+            self.assertEqual(doc.uri, "memory://sessions/x/1")
+            self.assertEqual(doc.body, "")
 
 
 class TestSessionStoreAdaptersAndCli(unittest.TestCase):
@@ -862,8 +850,7 @@ class TestSessionStoreAdaptersAndCli(unittest.TestCase):
             )
 
     def test_cli_end_to_end_from_external_cwd(self) -> None:
-        if AI_MEMORY_BIN is None:
-            self.skipTest("ai-memory binary not installed; set AI_MEMORY_BIN or clone sibling ai-memory repo")
+        assert AGENT_MEMORY_BIN is not None, "Missing agent-memory/bin/agent-memory"
         self.assertTrue(HARNESS_BIN.is_file(), f"Missing {HARNESS_BIN}")
         self.assertTrue(os.access(HARNESS_BIN, os.X_OK), f"{HARNESS_BIN} must be executable")
 
@@ -871,8 +858,8 @@ class TestSessionStoreAdaptersAndCli(unittest.TestCase):
             root = Path(tmp)
             _create_sample_workspace(root, with_status_script=True)
             sessions_file = root / "agents" / "var" / "sessions.json"
-            memory_dir = root / "isolated-memory"
-            memory_db = root / "isolated-var" / "memory.sqlite"
+            memory_vault = root / "isolated-vault"
+            memory_index = root / "isolated-var" / "memory.sqlite"
 
             def run_cli(*cli_args: str, stdin_text: str | None = None) -> subprocess.CompletedProcess[str]:
                 base = [
@@ -882,11 +869,11 @@ class TestSessionStoreAdaptersAndCli(unittest.TestCase):
                     "--sessions-file",
                     str(sessions_file),
                     "--memory-bin",
-                    str(AI_MEMORY_BIN),
-                    "--memory-dir",
-                    str(memory_dir),
-                    "--memory-db",
-                    str(memory_db),
+                    str(AGENT_MEMORY_BIN),
+                    "--memory-vault",
+                    str(memory_vault),
+                    "--memory-index",
+                    str(memory_index),
                 ]
                 return subprocess.run(
                     [*base, *cli_args],
@@ -957,7 +944,7 @@ class TestSessionStoreAdaptersAndCli(unittest.TestCase):
             self.assertEqual(cp2_proc.returncode, 0, cp2_proc.stderr)
             cp2_data = json.loads(cp2_proc.stdout)
             self.assertNotEqual(cp_data["handoff_id"], cp2_data["handoff_id"])
-            session_files = sorted((memory_dir / "sessions").glob("*.md"))
+            session_files = sorted((memory_vault / "sessions" / "release-triage").glob("*.md"))
             self.assertEqual(len(session_files), 2)
             for sf in session_files:
                 self.assertNotIn(raw_secret, sf.read_text(encoding="utf-8"))

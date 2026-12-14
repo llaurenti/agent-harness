@@ -26,6 +26,7 @@ if __package__:
     from .fakes import (
         FakeClock,
         FakeCommandRunner,
+        FakeHumanNotifier,
         FakeIdGen,
         FakeMemory,
         FakeRegistry,
@@ -37,6 +38,7 @@ else:
     from fakes import (
         FakeClock,
         FakeCommandRunner,
+        FakeHumanNotifier,
         FakeIdGen,
         FakeMemory,
         FakeRegistry,
@@ -61,35 +63,8 @@ def _find_peer_bin(name: str, env_var: str) -> Path | None:
     return Path(hit).resolve() if hit else None
 
 
-AI_MEMORY_BIN = _find_peer_bin("ai-memory", "AI_MEMORY_BIN")
-
-
-class _RemindCapableMemory(FakeMemory):
-    def __init__(self) -> None:
-        super().__init__()
-        self.reminders_sent: list[dict[str, object]] = []
-
-    def remind(
-        self,
-        *,
-        message_id: str,
-        title: str,
-        body: str,
-        deliver_in: str,
-        tags: tuple[str, ...],
-        source_agent: str,
-    ) -> str:
-        self.reminders_sent.append(
-            {
-                "message_id": message_id,
-                "title": title,
-                "body": body,
-                "deliver_in": deliver_in,
-                "tags": tags,
-                "source_agent": source_agent,
-            }
-        )
-        return message_id
+AGENT_MEMORY_BIN = _find_peer_bin("agent-memory", "AGENT_MEMORY_BIN")
+AGENT_BUS_BIN = _find_peer_bin("agent-bus", "AGENT_BUS_BIN")
 
 
 class TestKillSwitchAuditAndTick(unittest.TestCase):
@@ -99,8 +74,8 @@ class TestKillSwitchAuditAndTick(unittest.TestCase):
         *,
         specs: list[AgentSpec],
         cmd_result: CommandResult | None = None,
-    ) -> tuple[HarnessService, _RemindCapableMemory, FakeCommandRunner, FileKillSwitchStore, JsonlAuditLog]:
-        memory = _RemindCapableMemory()
+    ) -> tuple[HarnessService, FakeHumanNotifier, FakeCommandRunner, FileKillSwitchStore, JsonlAuditLog]:
+        notifier = FakeHumanNotifier()
         runner = FakeCommandRunner(result=cmd_result)
         ks = FileKillSwitchStore(tmp / "var")
         audit = JsonlAuditLog(tmp / "var" / "audit.jsonl")
@@ -109,7 +84,7 @@ class TestKillSwitchAuditAndTick(unittest.TestCase):
             registry=FakeRegistry(specs),
             sessions=FakeSessionStore(),
             runtimes={"prompt": FakeRuntime("prompt", emit_conversation_id=False)},
-            memory=memory,
+            memory=FakeMemory(),
             sandbox=FakeSandbox(ready=True),
             guardrails=RegexGuardrails(),
             command_runner=runner,
@@ -118,8 +93,9 @@ class TestKillSwitchAuditAndTick(unittest.TestCase):
             default_runtime="prompt",
             kill_switch=ks,
             audit_log=audit,
+            human_notifier=notifier,
         )
-        return svc, memory, runner, ks, audit
+        return svc, notifier, runner, ks, audit
 
     def _base_spec(
         self,
@@ -145,7 +121,7 @@ class TestKillSwitchAuditAndTick(unittest.TestCase):
             tmp = Path(td)
             spec_a = self._base_spec(tmp, "alpha")
             spec_b = self._base_spec(tmp, "beta")
-            svc, memory, runner, ks, audit = self._make_service(
+            svc, notifier, runner, ks, audit = self._make_service(
                 tmp,
                 specs=[spec_a, spec_b],
                 cmd_result=CommandResult(("check-tool",), 0, "", ""),
@@ -165,7 +141,7 @@ class TestKillSwitchAuditAndTick(unittest.TestCase):
             tick_b = svc.tick("beta")
             self.assertEqual(tick_b.outcome, "NOOP")
             self.assertEqual(len(runner.calls), 1)
-            self.assertEqual(memory.reminders_sent, [])
+            self.assertEqual(notifier.records, [])
 
             # Resume alpha -> works again.
             self.assertTrue(svc.resume("alpha"))
@@ -192,7 +168,7 @@ class TestKillSwitchAuditAndTick(unittest.TestCase):
             spec_exit = self._base_spec(tmp, "exit-loop", signal_mode="exit_code")
 
             # 1. nonempty_json with [] -> NOOP, 0 notifications
-            svc, mem, _, _, _ = self._make_service(
+            svc, notif1, _, _, _ = self._make_service(
                 tmp,
                 specs=[spec_json],
                 cmd_result=CommandResult(("check-tool",), 0, "[]\n", ""),
@@ -200,11 +176,11 @@ class TestKillSwitchAuditAndTick(unittest.TestCase):
             res = svc.tick("json-loop")
             self.assertEqual(res.outcome, "NOOP")
             self.assertFalse(res.notified)
-            self.assertEqual(mem.reminders_sent, [])
+            self.assertEqual(notif1.records, [])
 
             # 2. nonempty_json with item containing secret -> SIGNAL, scrubbed everywhere!
-            secret = "sk-proj-SECRETLOOPTOKEN1234567890"
-            svc2, mem2, _, _, audit2 = self._make_service(
+            secret = "sk-proj-" + "SECRETLOOPTOKEN1234567890"
+            svc2, notif2, _, _, audit2 = self._make_service(
                 tmp,
                 specs=[spec_json],
                 cmd_result=CommandResult(
@@ -217,13 +193,13 @@ class TestKillSwitchAuditAndTick(unittest.TestCase):
             res2 = svc2.tick("json-loop")
             self.assertEqual(res2.outcome, "SIGNAL")
             self.assertTrue(res2.notified)
-            self.assertEqual(res2.reminder_id, "tick-json-loop-signal")
-            self.assertEqual(len(mem2.reminders_sent), 1)
-            self.assertNotIn(secret, str(mem2.reminders_sent[0]["body"]))
+            self.assertTrue(res2.reminder_id.startswith("tick:json-loop:signal:"))
+            self.assertEqual(len(notif2.records), 1)
+            self.assertNotIn(secret, notif2.records[0].body)
             self.assertNotIn(secret, audit2.path.read_text(encoding="utf-8"))
 
             # 3. nonempty_json with garbage stdout -> ERROR (never silent NOOP!)
-            svc3, mem3, _, _, _ = self._make_service(
+            svc3, notif3, _, _, _ = self._make_service(
                 tmp,
                 specs=[spec_json],
                 cmd_result=CommandResult(("check-tool",), 0, "not-json", ""),
@@ -231,11 +207,11 @@ class TestKillSwitchAuditAndTick(unittest.TestCase):
             res3 = svc3.tick("json-loop")
             self.assertEqual(res3.outcome, "ERROR")
             self.assertTrue(res3.notified)
-            self.assertEqual(res3.reminder_id, "tick-json-loop-error")
-            self.assertEqual(len(mem3.reminders_sent), 1)
+            self.assertTrue(res3.reminder_id.startswith("tick:json-loop:error:"))
+            self.assertEqual(len(notif3.records), 1)
 
             # 4. exit_code mode: 10 -> SIGNAL, 1 -> ERROR, timeout -> ERROR
-            svc4, mem4, _, _, _ = self._make_service(
+            svc4, _, _, _, _ = self._make_service(
                 tmp,
                 specs=[spec_exit],
                 cmd_result=CommandResult(("check-tool",), 10, "5xx spike detected", ""),
@@ -244,7 +220,7 @@ class TestKillSwitchAuditAndTick(unittest.TestCase):
             self.assertEqual(res4.outcome, "SIGNAL")
             self.assertTrue(res4.notified)
 
-            svc5, mem5, _, _, _ = self._make_service(
+            svc5, _, _, _, _ = self._make_service(
                 tmp,
                 specs=[spec_exit],
                 cmd_result=CommandResult(("check-tool",), None, "", "", timed_out=True),
@@ -262,8 +238,8 @@ class TestKillSwitchAuditAndTick(unittest.TestCase):
                 svc.tick("no-loop")
 
     def test_cli_pause_resume_tick_and_audit_end_to_end_workspace_agnostic(self) -> None:
-        if AI_MEMORY_BIN is None:
-            self.skipTest("ai-memory binary not installed; set AI_MEMORY_BIN or clone sibling ai-memory repo")
+        assert AGENT_MEMORY_BIN is not None, "Missing agent-memory/bin/agent-memory"
+        assert AGENT_BUS_BIN is not None, "Missing agent-bus/bin/agent-bus"
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             agent_dir = root / "agents" / "watchdog-demo"
@@ -292,24 +268,29 @@ timeout_seconds = 5
 signal_mode = "nonempty_json"
 signal_exit_codes = [10]
 on_signal = "notify"
-remind_in = "0m"
+notify_to = "role:human.approver"
 """.strip()
                 + "\n",
                 encoding="utf-8",
             )
 
-            mem_dir = root / "mem"
-            mem_db = root / "mem.sqlite"
+            mem_vault = root / "vault"
+            mem_index = root / "mem.sqlite"
+            bus_db = root / "bus.sqlite"
             base = [
                 str(HARNESS_BIN),
                 "--workspace-root",
                 str(root),
                 "--memory-bin",
-                str(AI_MEMORY_BIN),
-                "--memory-dir",
-                str(mem_dir),
-                "--memory-db",
-                str(mem_db),
+                str(AGENT_MEMORY_BIN),
+                "--memory-vault",
+                str(mem_vault),
+                "--memory-index",
+                str(mem_index),
+                "--bus-bin",
+                str(AGENT_BUS_BIN),
+                "--bus-db",
+                str(bus_db),
             ]
 
             # NOOP tick
@@ -317,15 +298,19 @@ remind_in = "0m"
             self.assertEqual(r1.returncode, 0, r1.stderr)
             self.assertEqual(json.loads(r1.stdout)["outcome"], "NOOP")
 
-            # SIGNAL tick -> creates 1 idempotent reminder in isolated ai-memory
+            # SIGNAL tick -> publishes approval_req onto agent-bus for human.approver
             (root / "trigger").write_text("1", encoding="utf-8")
             r2 = subprocess.run([*base, "tick", "watchdog-demo", "--json"], text=True, capture_output=True)
             self.assertEqual(r2.returncode, 0, r2.stderr)
             d2 = json.loads(r2.stdout)
             self.assertEqual(d2["outcome"], "SIGNAL")
             self.assertTrue(d2["notified"])
-            self.assertEqual(d2["reminder_id"], "tick-watchdog-demo-signal")
-            self.assertTrue((mem_dir / "reminders" / "tick-watchdog-demo-signal.md").exists())
+            self.assertTrue(d2["reminder_id"])
+            inbox_proc = subprocess.run([*base, "human", "inbox", "--json"], text=True, capture_output=True)
+            self.assertEqual(inbox_proc.returncode, 0, inbox_proc.stderr)
+            inbox_items = json.loads(inbox_proc.stdout)["envelopes"]
+            self.assertEqual(len(inbox_items), 1)
+            self.assertEqual(inbox_items[0]["id"], d2["reminder_id"])
 
             # Pause agent -> spawn exits 2, tick returns PAUSED
             r3 = subprocess.run(
