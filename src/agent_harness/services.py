@@ -1444,6 +1444,14 @@ class HarnessService:
             released_leases=released,
         )
 
+    def _teardown_sandbox_best_effort(self, spec: AgentSpec, wt_path: Path) -> None:
+        if spec.sandbox_policy not in {"docker_sandbox", "container_sandbox"}:
+            return
+        try:
+            self._sandbox.down(spec, self._workspace_root, target_dir=wt_path)
+        except (HarnessError, OSError):  # allow-silent-except: best-effort container teardown before worktree removal
+            return
+
     def fail_claim(
         self,
         agent_id: str,
@@ -1474,6 +1482,7 @@ class HarnessService:
             pool_lease_ids=session.pool_lease_ids,
         )
         if remove_worktree and session.worktree_path:
+            self._teardown_sandbox_best_effort(spec, Path(session.worktree_path))
             base_repo = (
                 resolve_workspace_path(self._workspace_root, spec.sandbox_project_dir)
                 if spec.sandbox_project_dir
@@ -1633,6 +1642,7 @@ class HarnessService:
             raise WorkspaceLeaseError(f"Refusing to prune path outside worktrees dir: {target.worktree_path!r}")
 
         base_repo = resolve_workspace_path(self._workspace_root, spec.sandbox_project_dir) if spec.sandbox_project_dir else self._workspace_root
+        self._teardown_sandbox_best_effort(spec, wt_path)
         if wt_path.exists():
             res = self._command_runner.run(("git", "-C", str(base_repo), "worktree", "remove", "--force", str(wt_path)), self._workspace_root, 30)
             if res.timed_out or res.error or res.returncode != 0:

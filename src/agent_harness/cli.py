@@ -23,6 +23,10 @@ from agent_harness.adapters.registry_toml import TomlAgentRegistry
 from agent_harness.adapters.runtime_antigravity import AntigravityRuntimeAdapter
 from agent_harness.adapters.runtime_prompt import PromptRuntimeAdapter
 from agent_harness.adapters.sandbox_cli import SandboxCliAdapter
+from agent_harness.adapters.sandbox_cli_commands import (
+    add_sandbox_subparsers,
+    dispatch_sandbox_command,
+)
 from agent_harness.adapters.session_json import SessionJsonStore
 from agent_harness.domain import (
     AgentSpec,
@@ -129,6 +133,8 @@ def _spec_to_dict(spec: AgentSpec) -> dict[str, Any]:
         "memory_rag_enabled": spec.memory_rag_enabled,
         "sandbox_policy": spec.sandbox_policy,
         "sandbox_project_dir": spec.sandbox_project_dir,
+        "sandbox_policy_file": spec.sandbox_policy_file,
+        "sandbox_net": spec.sandbox_net,
         "sandbox_justification": spec.sandbox_justification,
         "approval_gates": list(spec.approval_gates),
         "guardrails_file": spec.guardrails_file,
@@ -337,6 +343,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional passthrough to agent-bus --db.",
     )
+    parser.add_argument("--sandbox-bin", type=Path, default=None, help="Path to agent-sandbox executable (default: AGENT_SANDBOX_BIN, sibling agent-sandbox/bin/agent-sandbox, or PATH).")
     parser.add_argument(
         "--now",
         default=None,
@@ -540,6 +547,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_hdec.add_argument("--role", default="human.approver", help="Fallback role capability.")
     _add_subcommand_json_flag(p_hdec)
 
+    add_sandbox_subparsers(sub)
+
     return parser
 
 
@@ -552,24 +561,30 @@ def _resolve_paths(args: argparse.Namespace) -> tuple[Path, Path, Path, Path, Pa
     return ws, agents_dir, var_dir, sessions_file, audit_file
 
 
-def _build_service(args: argparse.Namespace) -> tuple[HarnessService, Path, _SystemClock]:
+def _build_service(
+    args: argparse.Namespace,
+) -> tuple[HarnessService, Path, _SystemClock, tuple[TomlAgentRegistry, SessionJsonStore, SandboxCliAdapter, Path]]:
     workspace_root, agents_dir, var_dir, sessions_file, audit_file = _resolve_paths(args)
     memory_bin = _resolve_peer_binary(args.memory_bin, env_var="AGENT_MEMORY_BIN", workspace_root=workspace_root, tool_name="agent-memory")
     memory_vault = args.memory_vault.expanduser().resolve() if args.memory_vault is not None else None
     memory_index = args.memory_index.expanduser().resolve() if args.memory_index is not None else None
     bus_bin = _resolve_peer_binary(args.bus_bin, env_var="AGENT_BUS_BIN", workspace_root=workspace_root, tool_name="agent-bus")
     bus_db = args.bus_db.expanduser().resolve() if args.bus_db is not None else None
+    sandbox_bin = _resolve_peer_binary(args.sandbox_bin, env_var="AGENT_SANDBOX_BIN", workspace_root=workspace_root, tool_name="agent-sandbox")
     clock = _SystemClock(_parse_iso_override(args.now))
     now_cb = (lambda: format_utc_iso(clock.now())) if args.now else None
 
     runner = SubprocessCommandRunner()
+    registry = TomlAgentRegistry(agents_dir=agents_dir, workspace_root=workspace_root)
+    sessions = SessionJsonStore(path=sessions_file)
+    sandbox = SandboxCliAdapter(sandbox_bin=sandbox_bin, runner=runner, var_dir=var_dir)
     svc = HarnessService(
         workspace_root=workspace_root,
-        registry=TomlAgentRegistry(agents_dir=agents_dir, workspace_root=workspace_root),
-        sessions=SessionJsonStore(path=sessions_file),
+        registry=registry,
+        sessions=sessions,
         runtimes={"antigravity": AntigravityRuntimeAdapter(), "prompt": PromptRuntimeAdapter()},
         memory=AgentMemoryCliAdapter(binary=memory_bin, vault_path=memory_vault, index_path=memory_index),
-        sandbox=SandboxCliAdapter(runner=runner),
+        sandbox=sandbox,
         guardrails=RegexGuardrails(),
         command_runner=runner,
         clock=clock,
@@ -581,7 +596,7 @@ def _build_service(args: argparse.Namespace) -> tuple[HarnessService, Path, _Sys
         human_notifier=HumanDriverAdapter(outbox_path=var_dir / "human-outbox.jsonl", clock=clock),
         var_dir=var_dir,
     )
-    return svc, var_dir, clock
+    return svc, var_dir, clock, (registry, sessions, sandbox, workspace_root)
 
 
 def _read_task_note(task: str | None, task_file: Path | None) -> str | None:
@@ -601,7 +616,7 @@ def main(argv: list[str] | None = None) -> int:
     as_json = bool(args.as_json or getattr(args, "sub_as_json", False))
 
     try:
-        service, var_dir, clock = _build_service(args)
+        service, var_dir, clock, sb_ctx = _build_service(args)
 
         if args.command == "list":
             specs = service.list_agents()
@@ -976,6 +991,13 @@ def main(argv: list[str] | None = None) -> int:
                     return 0
                 print(f"Recorded {dec.decision} for {dec.envelope_id} -> {dec.ack_envelope_id} ({dec.to})")
                 return 0
+
+        if args.command == "sandbox":
+            registry, sessions, sandbox, workspace_root = sb_ctx
+            return dispatch_sandbox_command(
+                args, registry=registry, sessions=sessions, sandbox=sandbox,
+                workspace_root=workspace_root, as_json=as_json,
+            )
 
         parser.error(f"Unhandled command: {args.command}")
         return 2

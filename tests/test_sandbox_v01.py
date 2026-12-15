@@ -2,22 +2,56 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import stat
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
+from agent_harness import cli
 from agent_harness.adapters.registry_toml import TomlAgentRegistry
 from agent_harness.adapters.sandbox_cli import SandboxCliAdapter
-from agent_harness.domain import AgentSpec, CommandResult, SpecValidationError
+from agent_harness.adapters.session_json import SessionJsonStore
+from agent_harness.domain import (
+    AgentSpec,
+    CommandResult,
+    HarnessError,
+    SessionRecord,
+    SpecValidationError,
+)
+from agent_harness.services import HarnessService
 
 if __package__:
-    from .fakes import FakeCommandRunner
+    from .fakes import (
+        FakeBus,
+        FakeClock,
+        FakeCommandRunner,
+        FakeGuardrails,
+        FakeIdGen,
+        FakeMemory,
+        FakeRegistry,
+        FakeRuntime,
+        FakeSandbox,
+        FakeSessionStore,
+    )
 else:
-    from fakes import FakeCommandRunner
+    from fakes import (
+        FakeBus,
+        FakeClock,
+        FakeCommandRunner,
+        FakeGuardrails,
+        FakeIdGen,
+        FakeMemory,
+        FakeRegistry,
+        FakeRuntime,
+        FakeSandbox,
+        FakeSessionStore,
+    )
 
 
 def _make_fake_bin(path: Path) -> Path:
@@ -449,6 +483,335 @@ class TestSandboxCliAdapterV01(unittest.TestCase):
                 adapter = SandboxCliAdapter(runner=runner)
                 self.assertTrue(adapter.check_ready(spec, root).ready)
                 self.assertEqual(runner.calls[-1][0][0], str(ws_direct))
+
+
+def _make_recording_sandbox_bin(path: Path, log_path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    script = f"""#!{sys.executable}
+import json, sys
+from pathlib import Path
+
+argv = sys.argv[1:]
+with Path({str(log_path)!r}).open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(argv) + "\\n")
+
+cmd = argv[0] if argv else ""
+if cmd == "status":
+    print(json.dumps({{"running": True, "verify_attestation_valid": True}}))
+elif cmd in ("up", "verify", "down"):
+    print(json.dumps({{"ok": True, "verified": True}}))
+elif cmd == "exec":
+    sep = argv.index("--") if "--" in argv else len(argv)
+    inner = argv[sep + 1:]
+    if inner and inner[0] == "echo":
+        print(" ".join(inner[1:]))
+    else:
+        print(" ".join(inner))
+sys.exit(0)
+"""
+    path.write_text(script, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+    return path
+
+
+class TestSandboxCliSubcommands(unittest.TestCase):
+    """CLI integration tests for `agent-harness sandbox {up,status,verify,down,exec}`."""
+
+    def _setup_workspace(self, tmp: str) -> tuple[Path, Path, Path]:
+        root = Path(tmp) / "ws"
+        root.mkdir()
+        (root / "PLAYBOOK.md").write_text("# Playbook\n", encoding="utf-8")
+        (root / "proj").mkdir()
+        (root / "policies").mkdir()
+        (root / "policies" / "sandbox.toml").write_text("net = 'none'\n", encoding="utf-8")
+        agent_dir = root / "agents" / "runner"
+        agent_dir.mkdir(parents=True)
+        (agent_dir / "agent.toml").write_text(
+            """
+[agent]
+id = "runner"
+name = "Runner"
+role = "Sandboxed executor"
+
+[instructions]
+playbook = "PLAYBOOK.md"
+
+[sandbox]
+policy = "container_sandbox"
+project_dir = "proj"
+policy_file = "policies/sandbox.toml"
+net = "none"
+""".strip()
+            + "\n",
+            encoding="utf-8",
+        )
+        log_path = Path(tmp) / "sandbox_calls.jsonl"
+        fake_bin = _make_recording_sandbox_bin(Path(tmp) / "bin" / "agent-sandbox", log_path)
+        return root, fake_bin, log_path
+
+    def _run_cli(self, argv: list[str]) -> tuple[int, str, str]:
+        out = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = cli.main(argv)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_sandbox_lifecycle_and_exec_cli_commands(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root, fake_bin, log_path = self._setup_workspace(tmp)
+            proj_resolved = str((root / "proj").resolve())
+            base = ["--workspace-root", str(root), "--sandbox-bin", str(fake_bin)]
+
+            # list --json includes sandbox_policy_file and sandbox_net
+            rc_list, out_list, _ = self._run_cli([*base, "list", "--json"])
+            self.assertEqual(rc_list, 0)
+            specs_json = json.loads(out_list)
+            self.assertEqual(specs_json[0]["sandbox_policy_file"], "policies/sandbox.toml")
+            self.assertEqual(specs_json[0]["sandbox_net"], "none")
+
+            for subcmd in ("up", "status", "verify", "down"):
+                rc, out, _ = self._run_cli([*base, "sandbox", subcmd, "runner", "--json"])
+                self.assertEqual(rc, 0, msg=f"{subcmd} failed: {out}")
+                payload = json.loads(out)
+                self.assertTrue(payload["ready"])
+                self.assertEqual(payload["policy"], "container_sandbox")
+                self.assertIsNone(payload["target_dir"])
+
+            rc_exec, out_exec, _ = self._run_cli(
+                [*base, "sandbox", "exec", "runner", "--", "echo", "hi"]
+            )
+            self.assertEqual(rc_exec, 0)
+            self.assertEqual(out_exec.strip(), "hi")
+
+            rc_exec_json, out_exec_json, _ = self._run_cli(
+                [*base, "sandbox", "exec", "runner", "--json", "--timeout", "42", "--", "echo", "hi"]
+            )
+            self.assertEqual(rc_exec_json, 0)
+            exec_payload = json.loads(out_exec_json)
+            self.assertEqual(exec_payload["returncode"], 0)
+            self.assertEqual(exec_payload["stdout"].strip(), "hi")
+            self.assertEqual(exec_payload["argv"][-3:], ["--", "echo", "hi"])
+
+            # Empty exec command fails cleanly with exit code 2
+            rc_empty, _, err_empty = self._run_cli([*base, "sandbox", "exec", "runner", "--"])
+            self.assertEqual(rc_empty, 2)
+            self.assertIn("sandbox exec requires a command after --", err_empty)
+
+            calls = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(calls), 6)
+            for idx, expected_sub in enumerate(("up", "status", "verify", "down")):
+                self.assertEqual(calls[idx][0], expected_sub)
+                self.assertEqual(calls[idx][1:3], ["-C", proj_resolved])
+            self.assertEqual(calls[4][:3], ["exec", "-C", proj_resolved])
+            self.assertEqual(calls[4][-3:], ["--", "echo", "hi"])
+            self.assertIn("42", calls[5])
+
+    def test_sandbox_cli_targets_session_worktree_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root, fake_bin, log_path = self._setup_workspace(tmp)
+            var_dir = root / "agents" / "var"
+            wt_active = var_dir / "worktrees" / "runner" / "env_active"
+            wt_other = var_dir / "worktrees" / "runner" / "env_other"
+            wt_active.mkdir(parents=True)
+            wt_other.mkdir(parents=True)
+
+            store = SessionJsonStore(path=var_dir / "sessions.json")
+            store.save_sessions(
+                [
+                    SessionRecord(
+                        session_id="sess-old",
+                        agent_id="runner",
+                        runtime="prompt",
+                        conversation_id=None,
+                        title="old",
+                        status="archived",
+                        created_at="2026-12-09T10:00:00Z",
+                        updated_at="2026-12-09T10:00:00Z",
+                        worktree_path=str(wt_other),
+                    ),
+                    SessionRecord(
+                        session_id="sess-active",
+                        agent_id="runner",
+                        runtime="prompt",
+                        conversation_id=None,
+                        title="active",
+                        status="active",
+                        created_at="2026-12-09T11:00:00Z",
+                        updated_at="2026-12-09T11:00:00Z",
+                        worktree_path=str(wt_active),
+                    ),
+                ]
+            )
+            base = ["--workspace-root", str(root), "--sandbox-bin", str(fake_bin)]
+
+            # Default selects active session's worktree_path
+            rc, out, _ = self._run_cli([*base, "sandbox", "status", "runner", "--json"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(out)["target_dir"], str(wt_active))
+
+            # Explicit --session targets that session's worktree_path
+            rc2, out2, _ = self._run_cli(
+                [*base, "sandbox", "exec", "runner", "--session", "sess-old", "--", "echo", "wt"]
+            )
+            self.assertEqual(rc2, 0)
+            self.assertEqual(out2.strip(), "wt")
+
+            # Unknown --session returns exit code 2
+            rc3, _, err3 = self._run_cli(
+                [*base, "sandbox", "status", "runner", "--session", "sess-missing"]
+            )
+            self.assertEqual(rc3, 2)
+            self.assertIn("sess-missing", err3)
+
+            calls = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(calls[0][:3], ["status", "-C", str(wt_active.resolve())])
+            self.assertEqual(calls[1][:3], ["exec", "-C", str(wt_other.resolve())])
+
+
+class _FailingDownSandbox(FakeSandbox):
+    def down(
+        self,
+        spec: AgentSpec,
+        workspace_root: Path,
+        *,
+        target_dir: Path | None = None,
+    ):
+        self.down_calls.append((spec.id, target_dir))
+        raise HarnessError("simulated container teardown failure")
+
+
+class TestSandboxWorktreeTeardown(unittest.TestCase):
+    """Best-effort sandbox.down() teardown before worktree removal in prune_worktree and fail_claim."""
+
+    def _build(
+        self,
+        root: Path,
+        *,
+        policy: str = "container_sandbox",
+        sandbox: FakeSandbox | None = None,
+    ) -> tuple[HarnessService, FakeSessionStore, FakeSandbox, FakeCommandRunner, Path]:
+        (root / "PLAYBOOK.md").write_text("# Playbook\n", encoding="utf-8")
+        (root / "proj").mkdir(exist_ok=True)
+        var_dir = root / "agents" / "var"
+        var_dir.mkdir(parents=True, exist_ok=True)
+        spec = AgentSpec(
+            id="runner",
+            name="Runner",
+            role="Sandboxed executor",
+            playbook="PLAYBOOK.md",
+            sandbox_policy=policy,
+            sandbox_project_dir="proj" if policy in {"container_sandbox", "docker_sandbox"} else "",
+            sandbox_justification="local host test" if policy == "host_exception" else "",
+            workspace_strategy="git_worktree",
+            bus_node_id="workstation/runner",
+        )
+        sessions = FakeSessionStore()
+        sb = sandbox or FakeSandbox()
+        runner = FakeCommandRunner()
+        svc = HarnessService(
+            workspace_root=root,
+            registry=FakeRegistry([spec]),
+            sessions=sessions,
+            runtimes={"prompt": FakeRuntime("prompt")},
+            memory=FakeMemory(),
+            sandbox=sb,
+            guardrails=FakeGuardrails(),
+            command_runner=runner,
+            clock=FakeClock(),
+            id_gen=FakeIdGen(),
+            default_runtime="prompt",
+            bus=FakeBus(),
+            var_dir=var_dir,
+        )
+        return svc, sessions, sb, runner, var_dir
+
+    def test_prune_worktree_calls_sandbox_down_and_tolerates_harness_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "ws"
+            root.mkdir()
+            for sb_instance in (FakeSandbox(), _FailingDownSandbox()):
+                svc, sessions, sb, runner, var_dir = self._build(
+                    root, policy="container_sandbox", sandbox=sb_instance
+                )
+                wt_path = var_dir / "worktrees" / "runner" / "env_1"
+                wt_path.mkdir(parents=True, exist_ok=True)
+                sessions.save_session(
+                    SessionRecord(
+                        session_id="sess-1",
+                        agent_id="runner",
+                        runtime="prompt",
+                        conversation_id=None,
+                        title="t",
+                        status="active",
+                        created_at="2026-12-09T12:00:00Z",
+                        updated_at="2026-12-09T12:00:00Z",
+                        worktree_path=str(wt_path),
+                    )
+                )
+                res = svc.prune_worktree("runner", session_id="sess-1")
+                self.assertEqual(res.worktree_path, str(wt_path.resolve()))
+                self.assertEqual(sb.down_calls, [("runner", wt_path.resolve())])
+                self.assertTrue(
+                    any("worktree" in call[0] and "remove" in call[0] for call in runner.calls)
+                )
+
+            # Non-container policy does not call sandbox.down()
+            svc_host, sessions_host, sb_host, _, var_dir = self._build(
+                root, policy="host_exception"
+            )
+            wt_host = var_dir / "worktrees" / "runner" / "env_host"
+            wt_host.mkdir(parents=True, exist_ok=True)
+            sessions_host.save_session(
+                SessionRecord(
+                    session_id="sess-h",
+                    agent_id="runner",
+                    runtime="prompt",
+                    conversation_id=None,
+                    title="t",
+                    status="active",
+                    created_at="2026-12-09T12:00:00Z",
+                    updated_at="2026-12-09T12:00:00Z",
+                    worktree_path=str(wt_host),
+                )
+            )
+            svc_host.prune_worktree("runner", session_id="sess-h")
+            self.assertEqual(sb_host.down_calls, [])
+
+    def test_fail_claim_remove_worktree_calls_sandbox_down_and_tolerates_harness_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "ws"
+            root.mkdir()
+            for sb_instance in (FakeSandbox(), _FailingDownSandbox()):
+                svc, sessions, sb, runner, var_dir = self._build(
+                    root, policy="docker_sandbox", sandbox=sb_instance
+                )
+                wt_path = var_dir / "worktrees" / "runner" / "env_fail"
+                wt_path.mkdir(parents=True, exist_ok=True)
+                sessions.save_session(
+                    SessionRecord(
+                        session_id="sess-f",
+                        agent_id="runner",
+                        runtime="prompt",
+                        conversation_id=None,
+                        title="t",
+                        status="active",
+                        created_at="2026-12-09T12:00:00Z",
+                        updated_at="2026-12-09T12:00:00Z",
+                        claimed_envelope_id="env-123",
+                        worktree_path=str(wt_path),
+                    )
+                )
+                cleared = svc.fail_claim(
+                    "runner",
+                    reason="test fail",
+                    remove_worktree=True,
+                    session_id="sess-f",
+                )
+                self.assertIsNone(cleared.worktree_path)
+                self.assertEqual(sb.down_calls, [("runner", wt_path)])
+                self.assertTrue(
+                    any("worktree" in call[0] and "remove" in call[0] for call in runner.calls)
+                )
 
 
 if __name__ == "__main__":
