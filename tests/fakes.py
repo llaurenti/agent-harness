@@ -333,14 +333,79 @@ class FakeHumanNotifier:
 
 
 class FakeSandbox:
-    def __init__(self, *, ready: bool = True, detail: str = "ready") -> None:
+    def __init__(
+        self,
+        *,
+        ready: bool = True,
+        detail: str = "ready",
+        exec_result: CommandResult | None = None,
+    ) -> None:
         self.ready = ready
         self.detail = detail
+        self.exec_result = exec_result
         self.checked_agents: list[str] = []
+        self.up_calls: list[tuple[str, Path | None]] = []
+        self.verify_calls: list[tuple[str, Path | None]] = []
+        self.down_calls: list[tuple[str, Path | None]] = []
+        self.exec_calls: list[tuple[str, tuple[str, ...], Path | None, int]] = []
 
-    def check_ready(self, spec: AgentSpec, workspace_root: Path) -> SandboxCheck:
-        del workspace_root
+    def check_ready(
+        self,
+        spec: AgentSpec,
+        workspace_root: Path,
+        *,
+        target_dir: Path | None = None,
+    ) -> SandboxCheck:
+        del workspace_root, target_dir
         self.checked_agents.append(spec.id)
+        return SandboxCheck(ready=self.ready, policy=spec.sandbox_policy, detail=self.detail)
+
+    def ensure_up(
+        self,
+        spec: AgentSpec,
+        workspace_root: Path,
+        *,
+        target_dir: Path | None = None,
+    ) -> SandboxCheck:
+        del workspace_root
+        self.up_calls.append((spec.id, target_dir))
+        return SandboxCheck(ready=self.ready, policy=spec.sandbox_policy, detail=self.detail)
+
+    def exec_command(
+        self,
+        spec: AgentSpec,
+        workspace_root: Path,
+        argv: tuple[str, ...],
+        *,
+        target_dir: Path | None = None,
+        timeout_seconds: int = 300,
+    ) -> CommandResult:
+        del workspace_root
+        self.exec_calls.append((spec.id, argv, target_dir, timeout_seconds))
+        if self.exec_result is not None:
+            return self.exec_result
+        return CommandResult(argv=argv, returncode=0, stdout="", stderr="")
+
+    def verify(
+        self,
+        spec: AgentSpec,
+        workspace_root: Path,
+        *,
+        target_dir: Path | None = None,
+    ) -> SandboxCheck:
+        del workspace_root
+        self.verify_calls.append((spec.id, target_dir))
+        return SandboxCheck(ready=self.ready, policy=spec.sandbox_policy, detail=self.detail)
+
+    def down(
+        self,
+        spec: AgentSpec,
+        workspace_root: Path,
+        *,
+        target_dir: Path | None = None,
+    ) -> SandboxCheck:
+        del workspace_root
+        self.down_calls.append((spec.id, target_dir))
         return SandboxCheck(ready=self.ready, policy=spec.sandbox_policy, detail=self.detail)
 
 

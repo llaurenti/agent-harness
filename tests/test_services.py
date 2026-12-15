@@ -411,6 +411,27 @@ class TestBootstrapCompilation(unittest.TestCase):
             with self.assertRaises(SpecValidationError):
                 service.compile_bootstrap("docs-auditor")
 
+    def test_md4_compile_bootstrap_cache_prefix_is_stable_across_timestamps(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _setup_workspace(tmp)
+            service, _, _, _, _, clock = _build_service(root)
+
+            first = service.compile_bootstrap("docs-auditor", task_note="Audit README links.")
+            clock.advance(minutes=45)
+            second = service.compile_bootstrap("docs-auditor", task_note="Audit README links.")
+
+            marker = "## Live Workspace Status Snapshot"
+            head1, sep1, tail1 = first.prompt.partition(marker)
+            head2, sep2, tail2 = second.prompt.partition(marker)
+
+            self.assertEqual(sep1, marker)
+            self.assertEqual(sep2, marker)
+            self.assertEqual(head1.encode("utf-8"), head2.encode("utf-8"))
+            self.assertNotIn("Compiled at:", head1)
+            self.assertIn(f"- **Compiled at:** {first.compiled_at}", tail1)
+            self.assertIn(f"- **Compiled at:** {second.compiled_at}", tail2)
+            self.assertNotEqual(tail1, tail2)
+
 
 class TestCheckpoint(unittest.TestCase):
     """C5: checkpoint scrubs secrets via MemoryPort and updates active SessionRecord."""

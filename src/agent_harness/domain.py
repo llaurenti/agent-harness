@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
-SandboxPolicy = Literal["none", "host_exception", "docker_sandbox"]
+SandboxPolicy = Literal["none", "host_exception", "docker_sandbox", "container_sandbox"]
 SessionStatus = Literal["active", "archived", "superseded"]
 RuntimeKind = Literal["antigravity", "prompt"]
 ViolationSeverity = Literal["error", "warning"]
@@ -21,7 +21,7 @@ WorkspaceStrategy = Literal["none", "in_place", "git_worktree"]
 ResourceLeaseMode = Literal["READ", "WRITE"]
 
 VALID_SANDBOX_POLICIES: frozenset[str] = frozenset(
-    {"none", "host_exception", "docker_sandbox"}
+    {"none", "host_exception", "docker_sandbox", "container_sandbox"}
 )
 VALID_SESSION_STATUSES: frozenset[str] = frozenset(
     {"active", "archived", "superseded"}
@@ -233,6 +233,8 @@ class AgentSpec:
     sandbox_policy: SandboxPolicy = "none"
     sandbox_project_dir: str = ""
     sandbox_justification: str = ""
+    sandbox_policy_file: str = ""
+    sandbox_net: str = ""
     approval_gates: tuple[str, ...] = ()
     guardrails_file: str | None = None
     local_guardrails_file: str | None = None
@@ -333,14 +335,24 @@ class AgentSpec:
             errors.append(f"sandbox.policy {self.sandbox_policy!r} must be one of {sorted(VALID_SANDBOX_POLICIES)}.")
         elif self.sandbox_policy == "host_exception" and (not isinstance(self.sandbox_justification, str) or not self.sandbox_justification.strip()):
             errors.append("sandbox.justification is required when sandbox.policy is 'host_exception'.")
-        elif self.sandbox_policy == "docker_sandbox" and (not isinstance(self.sandbox_project_dir, str) or not self.sandbox_project_dir.strip()):
-            errors.append("sandbox.project_dir is required when sandbox.policy is 'docker_sandbox'.")
+        elif self.sandbox_policy in {"docker_sandbox", "container_sandbox"} and (not isinstance(self.sandbox_project_dir, str) or not self.sandbox_project_dir.strip()):
+            errors.append(f"sandbox.project_dir is required when sandbox.policy is {self.sandbox_policy!r}.")
 
+        resolved_proj: Path | None = None
         if self.sandbox_project_dir:
             try:
-                resolve_workspace_path(workspace_root, self.sandbox_project_dir)
+                resolved_proj = resolve_workspace_path(workspace_root, self.sandbox_project_dir)
             except SpecValidationError as exc:
                 errors.append(f"sandbox.project_dir: {exc}")
+        if not isinstance(self.sandbox_net, str) or self.sandbox_net not in {"", "none", "allowlist"}:
+            errors.append(f"sandbox.net {self.sandbox_net!r} must be one of ['', 'allowlist', 'none'].")
+        if self.sandbox_policy_file:
+            try:
+                resolved_pf = resolve_workspace_path(workspace_root, self.sandbox_policy_file)
+                if resolved_proj is not None and resolved_pf.is_relative_to(resolved_proj):
+                    errors.append(f"sandbox.policy_file must not be inside sandbox.project_dir: {self.sandbox_policy_file!r}.")
+            except SpecValidationError as exc:
+                errors.append(f"sandbox.policy_file: {exc}")
 
         if self.guardrails_file is not None:
             self._validate_required_file(field_name="safety.guardrails_file", raw_path=self.guardrails_file, workspace_root=workspace_root, errors=errors)

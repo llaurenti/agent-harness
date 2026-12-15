@@ -321,7 +321,6 @@ class HarnessService:
             f"# Agent Bootstrap: {spec.name} ({spec.id})",
             "",
             f"- **Role:** {spec.role}",
-            f"- **Compiled at:** {compiled_at}",
             f"- **Model tier:** {spec.model_tier}",
             f"- **Sandbox policy:** {spec.sandbox_policy}",
         ]
@@ -402,7 +401,7 @@ class HarnessService:
         sections.append("\n".join(handoff_lines))
 
         # 7. Live Workspace Status Snapshot
-        status_lines = ["## Live Workspace Status Snapshot", ""]
+        status_lines = ["## Live Workspace Status Snapshot", "", f"- **Compiled at:** {compiled_at}", ""]
         if not spec.status_command:
             status_lines.append("Not configured.")
         else:

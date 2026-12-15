@@ -139,9 +139,49 @@ class AuditLogPort(Protocol):
 
 
 class SandboxPort(Protocol):
-    """Checks sandbox policy readiness prior to spawning."""
+    """Manages and verifies sandbox policy readiness and container lifecycle."""
 
-    def check_ready(self, spec: AgentSpec, workspace_root: Path) -> SandboxCheck: ...
+    def check_ready(
+        self,
+        spec: AgentSpec,
+        workspace_root: Path,
+        *,
+        target_dir: Path | None = None,
+    ) -> SandboxCheck: ...
+
+    def ensure_up(
+        self,
+        spec: AgentSpec,
+        workspace_root: Path,
+        *,
+        target_dir: Path | None = None,
+    ) -> SandboxCheck: ...
+
+    def exec_command(
+        self,
+        spec: AgentSpec,
+        workspace_root: Path,
+        argv: tuple[str, ...],
+        *,
+        target_dir: Path | None = None,
+        timeout_seconds: int = 300,
+    ) -> CommandResult: ...
+
+    def verify(
+        self,
+        spec: AgentSpec,
+        workspace_root: Path,
+        *,
+        target_dir: Path | None = None,
+    ) -> SandboxCheck: ...
+
+    def down(
+        self,
+        spec: AgentSpec,
+        workspace_root: Path,
+        *,
+        target_dir: Path | None = None,
+    ) -> SandboxCheck: ...
 
 
 class GuardrailPort(Protocol):

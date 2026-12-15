@@ -30,7 +30,7 @@ _ALLOWED_TABLE_KEYS: dict[str, frozenset[str]] = {
     "memory": frozenset(
         {"namespace", "tags", "recall_query", "recall_limit", "read_scopes", "write_scopes", "rag_enabled"}
     ),
-    "sandbox": frozenset({"policy", "project_dir", "justification"}),
+    "sandbox": frozenset({"policy", "project_dir", "justification", "policy_file", "net"}),
     "safety": frozenset(
         {"approval_gates", "guardrails_file", "local_guardrails_file", "max_draft_sentences"}
     ),
@@ -358,6 +358,8 @@ class TomlAgentRegistry:
             sandbox_policy=cast(SandboxPolicy, policy_raw),
             sandbox_project_dir=_expect_str(sbx_tbl, "project_dir", section="sandbox", path=path, default=""),
             sandbox_justification=_expect_str(sbx_tbl, "justification", section="sandbox", path=path, default=""),
+            sandbox_policy_file=_expect_str(sbx_tbl, "policy_file", section="sandbox", path=path, default=""),
+            sandbox_net=_expect_str(sbx_tbl, "net", section="sandbox", path=path, default=""),
             approval_gates=_expect_str_list(safe_tbl, "approval_gates", section="safety", path=path),
             guardrails_file=_expect_optional_str(safe_tbl, "guardrails_file", section="safety", path=path),
             local_guardrails_file=_expect_optional_str(safe_tbl, "local_guardrails_file", section="safety", path=path),
