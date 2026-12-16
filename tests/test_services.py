@@ -541,5 +541,133 @@ class TestCheckpoint(unittest.TestCase):
             self.assertEqual(memory.saved_notes, [])
 
 
+class TestInjectionTelemetryAndPreRrfFloors(unittest.TestCase):
+    """Slice 2C-2A: pre-RRF floor forwarding, injection telemetry, and audit persistence."""
+
+    def test_compile_bootstrap_forwards_floors_and_captures_injected_uris(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _setup_workspace(tmp)
+            spec = _make_spec(memory_min_bm25=1.25, memory_min_cosine=0.35)
+            hits = [
+                MemoryHit(
+                    uri="memory://sessions/docs-auditor/h1",
+                    sha256="a" * 64,
+                    kind="session",
+                    title="Handoff 1",
+                    tags=("docs-auditor",),
+                    snippet="summary 1",
+                ),
+                MemoryHit(
+                    uri="memory://sessions/docs-auditor/h2",
+                    sha256="b" * 64,
+                    kind="session",
+                    title="Handoff 2",
+                    tags=("docs-auditor",),
+                    snippet="summary 2",
+                ),
+            ]
+            memory = FakeMemory(hits=hits)
+            service, _, _, _, _, _ = _build_service(root, spec=spec, memory=memory)
+
+            compiled = service.compile_bootstrap("docs-auditor")
+            self.assertEqual(memory.search_floors, [(1.25, 0.35)])
+            self.assertEqual(
+                compiled.injected_memory_uris,
+                ("memory://sessions/docs-auditor/h1", "memory://sessions/docs-auditor/h2"),
+            )
+
+    def test_spawn_and_claim_persist_injected_uris_and_record_inject_best_effort(self) -> None:
+        from agent_harness.adapters.audit_jsonl import JsonlAuditLog
+        from agent_harness.domain import BusEnvelopeView
+        try:
+            from .fakes import FakeBus
+        except ImportError:
+            from fakes import FakeBus  # type: ignore[no-redef]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _setup_workspace(tmp)
+            audit_path = root / "var" / "audit.jsonl"
+            audit = JsonlAuditLog(audit_path)
+            # Write a legacy audit line without injected_memory_uris
+            audit_path.parent.mkdir(parents=True, exist_ok=True)
+            audit_path.write_text(
+                '{"schema_version":1,"timestamp":"2026-12-09T10:00:00Z","agent_id":"docs-auditor","action":"tick","outcome":"NOOP"}\n',
+                encoding="utf-8",
+            )
+            legacy_events = audit.tail(limit=5)
+            self.assertEqual(len(legacy_events), 1)
+            self.assertEqual(legacy_events[0].injected_memory_uris, ())
+
+            hits = [
+                MemoryHit(
+                    uri="memory://sessions/docs-auditor/h1",
+                    sha256="a" * 64,
+                    kind="session",
+                    title="Handoff 1",
+                    tags=(),
+                    snippet="snip",
+                )
+            ]
+            spec = _make_spec(bus_capabilities=("docs-auditor",))
+            memory = FakeMemory(hits=hits)
+            bus = FakeBus()
+            bus.queue.append(
+                BusEnvelopeView(
+                    id="env-1",
+                    seq_id=1,
+                    trace_id="trc-123",
+                    parent_id=None,
+                    from_actor="human:op",
+                    to="role:docs-auditor",
+                    kind="task",
+                    ttl_hops=4,
+                    payload_summary="Audit docs",
+                    context_uris=(
+                        ("memory://sessions/docs-auditor/h1", "a" * 64),
+                        ("memory://shared/context-1", "c" * 64),
+                        ("https://example.com/ignored", "d" * 64),
+                    ),
+                )
+            )
+            service = HarnessService(
+                workspace_root=root,
+                registry=FakeRegistry([spec]),
+                sessions=FakeSessionStore(),
+                runtimes={"antigravity": FakeRuntime("antigravity"), "prompt": FakeRuntime("prompt", emit_conversation_id=False)},
+                memory=memory,
+                sandbox=FakeSandbox(ready=True),
+                guardrails=FakeGuardrails(),
+                command_runner=FakeCommandRunner(CommandResult(argv=(), returncode=0, stdout="ok\n", stderr="")),
+                clock=FakeClock(),
+                id_gen=FakeIdGen(),
+                audit_log=audit,
+                bus=bus,
+            )
+
+            res = service.claim_work("docs-auditor", spawn_session=True)
+            self.assertIsNotNone(res)
+            # First call from spawn_agent (bootstrap URI), second from claim_work (remaining context memory:// URI)
+            self.assertEqual(len(memory.inject_calls), 2)
+            self.assertEqual(memory.inject_calls[0][0], ("memory://sessions/docs-auditor/h1",))
+            self.assertEqual(memory.inject_calls[0][1], "cell:workstation/docs-auditor")
+            self.assertEqual(memory.inject_calls[0][3], "trc-123")
+            self.assertEqual(memory.inject_calls[1][0], ("memory://shared/context-1",))
+            self.assertEqual(memory.inject_calls[1][3], "trc-123")
+
+            events = audit.tail(limit=10)
+            spawn_ev = [e for e in events if e.action == "spawn"][-1]
+            claim_ev = [e for e in events if e.action == "claim"][-1]
+            self.assertEqual(spawn_ev.injected_memory_uris, ("memory://sessions/docs-auditor/h1",))
+            self.assertEqual(
+                claim_ev.injected_memory_uris,
+                ("memory://sessions/docs-auditor/h1", "memory://shared/context-1"),
+            )
+
+            # Best-effort: inject_error must not fail spawn_agent
+            memory.inject_error = HarnessError("memory backend unavailable")
+            spawn_res = service.spawn_agent("docs-auditor", force=True, trace_id="trc-err")
+            self.assertEqual(spawn_res.bootstrap.injected_memory_uris, ("memory://sessions/docs-auditor/h1",))
+
+
 if __name__ == "__main__":
     unittest.main()

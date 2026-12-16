@@ -112,7 +112,7 @@ def _resolve_peer_binary(
 
 
 def _spec_to_dict(spec: AgentSpec) -> dict[str, Any]:
-    return {
+    data: dict[str, Any] = {
         "id": spec.id,
         "name": spec.name,
         "role": spec.role,
@@ -164,6 +164,11 @@ def _spec_to_dict(spec: AgentSpec) -> dict[str, Any]:
         "budget_max_cost_usd_per_day": spec.budget_max_cost_usd_per_day,
         "manifest_path": spec.manifest_path,
     }
+    if spec.memory_min_bm25 is not None:
+        data["memory_min_bm25"] = spec.memory_min_bm25
+    if spec.memory_min_cosine is not None:
+        data["memory_min_cosine"] = spec.memory_min_cosine
+    return data
 
 
 def _pause_to_dict(state: PauseState) -> dict[str, Any]:
@@ -192,6 +197,7 @@ def _audit_to_dict(ev: AuditEvent) -> dict[str, Any]:
         "tokens_in": ev.tokens_in,
         "tokens_out": ev.tokens_out,
         "model": ev.model,
+        "injected_memory_uris": list(ev.injected_memory_uris),
     }
 
 

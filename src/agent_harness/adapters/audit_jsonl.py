@@ -39,6 +39,7 @@ class JsonlAuditLog:
             "tokens_cache_read": event.tokens_cache_read,
             "thinking_summary": event.thinking_summary,
             "thinking_uri": event.thinking_uri,
+            "injected_memory_uris": list(event.injected_memory_uris),
         }
         line = json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "\n"
         try:
@@ -91,6 +92,12 @@ class JsonlAuditLog:
                 raise HarnessError(
                     f"Corrupt audit log {self._path} line {idx}: expected JSON object."
                 )
+            raw_uris = data.get("injected_memory_uris")
+            injected_uris = (
+                tuple(str(u) for u in raw_uris if u is not None)
+                if isinstance(raw_uris, list)
+                else ()
+            )
             ev = AuditEvent(
                 schema_version=int(data.get("schema_version", 1)),
                 timestamp=str(data.get("timestamp", "")),
@@ -110,6 +117,7 @@ class JsonlAuditLog:
                 tokens_cache_read=int(data.get("tokens_cache_read", 0) or 0),
                 thinking_summary=str(data.get("thinking_summary", "") or ""),
                 thinking_uri=str(data.get("thinking_uri", "") or ""),
+                injected_memory_uris=injected_uris,
             )
             if agent_id is None or ev.agent_id == agent_id:
                 events.append(ev)

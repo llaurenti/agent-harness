@@ -208,11 +208,15 @@ class FakeMemory:
         hits: list[MemoryHit] | None = None,
         search_error: Exception | None = None,
         put_error: Exception | None = None,
+        inject_error: Exception | None = None,
     ) -> None:
         self.hits = list(hits or [])
         self.search_error = search_error
         self.put_error = put_error
+        self.inject_error = inject_error
         self.search_calls: list[tuple[str, int, tuple[str, ...]]] = []
+        self.search_floors: list[tuple[float | None, float | None]] = []
+        self.inject_calls: list[tuple[tuple[str, ...], str, tuple[str, ...], str]] = []
         self.saved_notes: list[SavedSessionNote] = []
 
     def search(
@@ -224,12 +228,29 @@ class FakeMemory:
         namespace: str | None = None,
         kind: str | None = None,
         tags: tuple[str, ...] = (),
+        min_bm25: float | None = None,
+        min_cosine: float | None = None,
     ) -> list[MemoryHit]:
         del namespace, kind, tags
         self.search_calls.append((query, limit, read_scopes))
+        self.search_floors.append((min_bm25, min_cosine))
         if self.search_error is not None:
             raise self.search_error
         return list(self.hits[:limit])
+
+    def record_inject(
+        self,
+        *,
+        uris: Sequence[str],
+        actor: str,
+        read_scopes: tuple[str, ...],
+        trace_id: str = "",
+    ) -> int:
+        uri_tuple = tuple(uris)
+        self.inject_calls.append((uri_tuple, actor, read_scopes, trace_id))
+        if self.inject_error is not None:
+            raise self.inject_error
+        return len(uri_tuple)
 
     def put(
         self,

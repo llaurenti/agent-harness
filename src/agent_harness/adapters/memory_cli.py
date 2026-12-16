@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -94,6 +95,8 @@ class AgentMemoryCliAdapter:
         namespace: str | None = None,
         kind: str | None = None,
         tags: tuple[str, ...] = (),
+        min_bm25: float | None = None,
+        min_cosine: float | None = None,
     ) -> list[MemoryHit]:
         if limit <= 0 or not query.strip():
             return []
@@ -106,6 +109,10 @@ class AgentMemoryCliAdapter:
             args.extend(["--kind", kind])
         for tag in tags:
             args.append(f"--tag={tag}")
+        if min_bm25 is not None:
+            args.extend(["--min-bm25", str(min_bm25)])
+        if min_cosine is not None:
+            args.extend(["--min-cosine", str(min_cosine)])
         args.extend(["--", query])
 
         data = self._invoke_json(args)
@@ -215,3 +222,25 @@ class AgentMemoryCliAdapter:
             tags=_as_tags(meta.get("tags")),
             author=_as_str(meta.get("author")),
         )
+
+    def record_inject(
+        self,
+        *,
+        uris: Sequence[str],
+        actor: str,
+        read_scopes: tuple[str, ...],
+        trace_id: str = "",
+    ) -> int:
+        uri_list = [u for u in uris if u]
+        if not uri_list:
+            return 0
+        args: list[str] = ["record-inject", "--actor", actor]
+        if trace_id:
+            args.extend(["--trace", trace_id])
+        for scope in read_scopes:
+            args.extend(["--read-scope", scope])
+        for uri in uri_list:
+            args.extend(["--uri", uri])
+        data = self._invoke_json(args)
+        raw = data.get("recorded", data.get("count", len(uri_list)))
+        return int(raw) if isinstance(raw, int) and not isinstance(raw, bool) else len(uri_list)

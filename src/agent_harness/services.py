@@ -49,6 +49,7 @@ from agent_harness.domain import (
     parse_pool_spec,
     resolve_workspace_path,
 )
+from agent_harness.memory_telemetry import collect_injected_uris, record_injected_best_effort
 from agent_harness.ports import (
     AgentRegistryPort,
     AuditLogPort,
@@ -374,21 +375,21 @@ class HarnessService:
         # 6. Latest Session Handoffs (agent-memory)
         handoff_lines = ["## Latest Session Handoffs (agent-memory)", ""]
         recall_query = spec.memory_recall_query.strip() or spec.memory_namespace.strip() or spec.id
+        injected_uris: tuple[str, ...] = ()
         if spec.memory_recall_limit == 0:
             handoff_lines.append("None.")
         else:
             try:
                 hits = self._memory.search(
-                    recall_query,
-                    limit=spec.memory_recall_limit,
-                    read_scopes=spec.effective_memory_read_scopes(),
-                    kind="session",
+                    recall_query, limit=spec.memory_recall_limit, read_scopes=spec.effective_memory_read_scopes(),
+                    kind="session", min_bm25=spec.memory_min_bm25, min_cosine=spec.memory_min_cosine,
                 )
             except (HarnessError, OSError, ValueError, RuntimeError) as exc:
                 msg = f"Failed to recall session handoffs from memory: {exc}"
                 warnings.append(msg)
                 handoff_lines.append(f"> WARNING: {msg}")
             else:
+                injected_uris = tuple(h.uri for h in hits if h.uri)
                 if not hits:
                     handoff_lines.append("None.")
                 else:
@@ -455,12 +456,7 @@ class HarnessService:
             sections.append(f"## Initial Task\n\n{task_note.strip()}")
 
         prompt = "\n\n".join(sections) + "\n"
-        return CompiledBootstrap(
-            agent_id=spec.id,
-            compiled_at=compiled_at,
-            prompt=prompt,
-            warnings=tuple(warnings),
-        )
+        return CompiledBootstrap(agent_id=spec.id, compiled_at=compiled_at, prompt=prompt, warnings=tuple(warnings), injected_memory_uris=injected_uris)
 
     def spawn_agent(
         self,
@@ -472,6 +468,7 @@ class HarnessService:
         task_note: str | None = None,
         force: bool = False,
         pin: bool | None = None,
+        trace_id: str = "",
     ) -> SpawnResult:
         """Spawn a new managed session, enforcing kill switch, sandbox readiness, and <= 1 active session."""
         spec = self._registry.get_spec(agent_id)
@@ -512,7 +509,8 @@ class HarnessService:
         )
         self._sessions.save_sessions([*(replace(prior, status="superseded", updated_at=now_iso) for prior in existing_active), record])
         combined_warnings = bootstrap.warnings + handle.warnings
-        self._record_audit(AuditEvent(timestamp=now_iso, agent_id=spec.id, action="spawn", outcome="OK", detail=f"session={record.session_id} runtime={runtime.name}"))
+        record_injected_best_effort(self._memory, spec=spec, uris=bootstrap.injected_memory_uris, trace_id=trace_id)
+        self._record_audit(AuditEvent(timestamp=now_iso, agent_id=spec.id, action="spawn", outcome="OK", detail=f"session={record.session_id} runtime={runtime.name}", injected_memory_uris=bootstrap.injected_memory_uris))
         return SpawnResult(record=record, bootstrap=bootstrap, runtime_output=handle.output, warnings=combined_warnings)
 
     def status(self, agent_id: str | None = None) -> list[SessionStatusEntry]:
@@ -1194,6 +1192,7 @@ class HarnessService:
         runtime_output = ""
         warnings: tuple[str, ...] = ()
         spawned = False
+        spawn_uris: tuple[str, ...] = ()
         if spawn_session:
             task_lines = [
                 f"- **Envelope ID:** `{env.id}` (`trace_id={env.trace_id}`, `ttl_hops={env.ttl_hops}`)",
@@ -1216,14 +1215,13 @@ class HarnessService:
                 f"and finish via `agent-harness emit {spec.id} ...`."
             )
             spawn_res = self.spawn_agent(
-                spec.id,
-                runtime_name=runtime_name,
-                task_note="\n".join(task_lines),
-                force=force or bool(existing_active),
+                spec.id, runtime_name=runtime_name, task_note="\n".join(task_lines),
+                force=force or bool(existing_active), trace_id=env.trace_id,
             )
             base_record = spawn_res.record
             runtime_output = spawn_res.runtime_output
             warnings = spawn_res.warnings
+            spawn_uris = spawn_res.bootstrap.injected_memory_uris
             spawned = True
         elif existing_active:
             base_record = existing_active[-1]
@@ -1256,18 +1254,10 @@ class HarnessService:
             worktree_branch=wt_branch,
         )
         self._sessions.save_session(bound)
-        self._record_audit(
-            AuditEvent(
-                timestamp=now_iso,
-                agent_id=spec.id,
-                action="claim",
-                outcome="OK",
-                detail=(
-                    f"env={env.id} trace={env.trace_id} "
-                    f"lease={ws_lease_id or 'none'} epoch={ws_epoch}"
-                ),
-            )
-        )
+        all_uris = collect_injected_uris(spawn_uris, env.context_uris)
+        extra_uris = tuple(u for u in all_uris if u not in spawn_uris)
+        record_injected_best_effort(self._memory, spec=spec, uris=extra_uris, trace_id=env.trace_id)
+        self._record_audit(AuditEvent(timestamp=now_iso, agent_id=spec.id, action="claim", outcome="OK", detail=f"env={env.id} trace={env.trace_id} lease={ws_lease_id or 'none'} epoch={ws_epoch}", injected_memory_uris=all_uris))
         return ClaimWorkResult(
             agent_id=spec.id,
             actor_id=actor_id,

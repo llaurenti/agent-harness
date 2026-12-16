@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 from dataclasses import dataclass
@@ -20,12 +21,8 @@ KillSwitchScope = Literal["none", "global", "agent"]
 WorkspaceStrategy = Literal["none", "in_place", "git_worktree"]
 ResourceLeaseMode = Literal["READ", "WRITE"]
 
-VALID_SANDBOX_POLICIES: frozenset[str] = frozenset(
-    {"none", "host_exception", "docker_sandbox", "container_sandbox"}
-)
-VALID_SESSION_STATUSES: frozenset[str] = frozenset(
-    {"active", "archived", "superseded"}
-)
+VALID_SANDBOX_POLICIES: frozenset[str] = frozenset({"none", "host_exception", "docker_sandbox", "container_sandbox"})
+VALID_SESSION_STATUSES: frozenset[str] = frozenset({"active", "archived", "superseded"})
 VALID_LOOP_SIGNAL_MODES: frozenset[str] = frozenset({"exit_code", "nonempty_json"})
 VALID_LOOP_ON_SIGNAL: frozenset[str] = frozenset({"notify", "dispatch"})
 VALID_WORKSPACE_STRATEGIES: frozenset[str] = frozenset({"none", "in_place", "git_worktree"})
@@ -133,13 +130,7 @@ class AgentNotFoundError(HarnessError):
 class ActiveSessionExistsError(HarnessError):
     """Raised when spawning an agent that already has an active session without force."""
 
-    def __init__(
-        self,
-        *,
-        agent_id: str,
-        session_id: str,
-        conversation_id: str | None,
-    ) -> None:
+    def __init__(self, *, agent_id: str, session_id: str, conversation_id: str | None) -> None:
         self.agent_id = agent_id
         self.session_id = session_id
         self.conversation_id = conversation_id
@@ -166,14 +157,7 @@ class RuntimeAdapterError(HarnessError):
 class KillSwitchError(HarnessError):
     """Raised fail-closed when a global or per-agent kill switch is active."""
 
-    def __init__(
-        self,
-        *,
-        scope: Literal["global", "agent"],
-        agent_id: str | None,
-        reason: str,
-        paused_at: str,
-    ) -> None:
+    def __init__(self, *, scope: Literal["global", "agent"], agent_id: str | None, reason: str, paused_at: str) -> None:
         self.scope = scope
         self.agent_id = agent_id
         self.reason = reason
@@ -230,6 +214,8 @@ class AgentSpec:
     memory_read_scopes: tuple[str, ...] = ()
     memory_write_scopes: tuple[str, ...] = ()
     memory_rag_enabled: bool = False
+    memory_min_bm25: float | None = None
+    memory_min_cosine: float | None = None
     sandbox_policy: SandboxPolicy = "none"
     sandbox_project_dir: str = ""
     sandbox_justification: str = ""
@@ -330,6 +316,9 @@ class AgentSpec:
                     errors.append(f"{field_label}[{idx}]: {exc}")
         if not isinstance(self.memory_rag_enabled, bool):
             errors.append("memory.rag_enabled must be a boolean.")
+        for fname, fval in (("memory.min_bm25", self.memory_min_bm25), ("memory.min_cosine", self.memory_min_cosine)):
+            if fval is not None and (isinstance(fval, bool) or not isinstance(fval, (int, float)) or not math.isfinite(fval) or fval < 0.0):
+                errors.append(f"{fname} must be a non-negative finite number.")
 
         if self.sandbox_policy not in VALID_SANDBOX_POLICIES:
             errors.append(f"sandbox.policy {self.sandbox_policy!r} must be one of {sorted(VALID_SANDBOX_POLICIES)}.")
@@ -507,6 +496,7 @@ class CompiledBootstrap:
     compiled_at: str
     prompt: str
     warnings: tuple[str, ...] = ()
+    injected_memory_uris: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -682,6 +672,7 @@ class AuditEvent:
     tokens_cache_read: int = 0
     thinking_summary: str = ""
     thinking_uri: str = ""
+    injected_memory_uris: tuple[str, ...] = ()
     schema_version: int = 1
 
 

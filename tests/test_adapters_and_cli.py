@@ -611,6 +611,69 @@ class TestAgentMemoryCliAdapter(unittest.TestCase):
             self.assertEqual(doc.uri, "memory://sessions/x/1")
             self.assertEqual(doc.body, "")
 
+    def test_search_forwards_pre_rrf_floors_and_record_inject_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "argv.jsonl"
+            fake_bin = Path(tmp) / "fake-agent-memory"
+            fake_bin.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                f"with open({str(log_path)!r}, 'a', encoding='utf-8') as fh:\n"
+                "    fh.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                "if 'search' in sys.argv:\n"
+                "    print(json.dumps({'hits': []}))\n"
+                "elif 'record-inject' in sys.argv:\n"
+                "    print(json.dumps({'recorded': 2}))\n",
+                encoding="utf-8",
+            )
+            fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IXUSR)
+            adapter = AgentMemoryCliAdapter(binary=fake_bin)
+
+            # Empty uris returns 0 without spawning subprocess
+            self.assertEqual(
+                adapter.record_inject(uris=(), actor="cell:ws/a", read_scopes=("memory://sessions/*",)),
+                0,
+            )
+            self.assertFalse(log_path.exists())
+
+            adapter.search(
+                "query",
+                limit=3,
+                read_scopes=("memory://sessions/a/*",),
+                min_bm25=0.5,
+                min_cosine=0.25,
+            )
+            count = adapter.record_inject(
+                uris=("memory://sessions/a/1", "memory://sessions/a/2"),
+                actor="cell:ws/a",
+                read_scopes=("memory://sessions/a/*",),
+                trace_id="trc-9",
+            )
+            self.assertEqual(count, 2)
+            calls = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(calls), 2)
+            self.assertIn("--min-bm25", calls[0])
+            self.assertEqual(calls[0][calls[0].index("--min-bm25") + 1], "0.5")
+            self.assertIn("--min-cosine", calls[0])
+            self.assertEqual(calls[0][calls[0].index("--min-cosine") + 1], "0.25")
+            self.assertEqual(
+                calls[1],
+                [
+                    "--json",
+                    "record-inject",
+                    "--actor",
+                    "cell:ws/a",
+                    "--trace",
+                    "trc-9",
+                    "--read-scope",
+                    "memory://sessions/a/*",
+                    "--uri",
+                    "memory://sessions/a/1",
+                    "--uri",
+                    "memory://sessions/a/2",
+                ],
+            )
+
 
 class TestSessionStoreAdaptersAndCli(unittest.TestCase):
     """C9: Atomic SessionJsonStore, path resolution from other CWD, and full CLI flow."""
@@ -776,6 +839,67 @@ class TestSessionStoreAdaptersAndCli(unittest.TestCase):
             with self.assertRaises(SpecValidationError) as ctx_list_sym:
                 TomlAgentRegistry(isolated_agents, root).list_specs()
             self.assertIn("escapes agents directory", str(ctx_list_sym.exception))
+
+    def test_toml_registry_memory_floors_validation_and_cli_json(self) -> None:
+        from agent_harness.adapters.audit_jsonl import JsonlAuditLog
+        from agent_harness.cli import _audit_to_dict, _spec_to_dict
+        from agent_harness.domain import AuditEvent
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _create_sample_workspace(root)
+            registry = TomlAgentRegistry(root / "agents", root)
+            default_spec = registry.get_spec("release-triage")
+            self.assertIsNone(default_spec.memory_min_bm25)
+            self.assertIsNone(default_spec.memory_min_cosine)
+            default_dict = _spec_to_dict(default_spec)
+            self.assertNotIn("memory_min_bm25", default_dict)
+            self.assertNotIn("memory_min_cosine", default_dict)
+
+            # Valid explicit floors
+            good_dir = root / "agents" / "floor-ok"
+            good_dir.mkdir(parents=True)
+            (good_dir / "agent.toml").write_text(
+                '[agent]\nid = "floor-ok"\nname = "Floor"\nrole = "R"\n'
+                '[instructions]\nplaybook = "agents/release-triage/PLAYBOOK.md"\n'
+                '[memory]\nmin_bm25 = 0.75\nmin_cosine = 0.2\n',
+                encoding="utf-8",
+            )
+            good_spec = registry.get_spec("floor-ok")
+            self.assertEqual(good_spec.memory_min_bm25, 0.75)
+            self.assertEqual(good_spec.memory_min_cosine, 0.2)
+            good_dict = _spec_to_dict(good_spec)
+            self.assertEqual(good_dict["memory_min_bm25"], 0.75)
+            self.assertEqual(good_dict["memory_min_cosine"], 0.2)
+
+            # Negative floor rejected
+            bad_dir = root / "agents" / "floor-bad"
+            bad_dir.mkdir(parents=True)
+            (bad_dir / "agent.toml").write_text(
+                '[agent]\nid = "floor-bad"\nname = "Bad"\nrole = "R"\n'
+                '[instructions]\nplaybook = "agents/release-triage/PLAYBOOK.md"\n'
+                '[memory]\nmin_bm25 = -0.1\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(SpecValidationError):
+                registry.get_spec("floor-bad")
+
+            # Audit JSON includes injected_memory_uris
+            audit = JsonlAuditLog(root / "var" / "audit.jsonl")
+            audit.append(
+                AuditEvent(
+                    timestamp="2026-12-09T12:00:00Z",
+                    agent_id="floor-ok",
+                    action="spawn",
+                    outcome="OK",
+                    injected_memory_uris=("memory://sessions/floor-ok/s1",),
+                )
+            )
+            tailed = audit.tail(limit=5)
+            self.assertEqual(
+                _audit_to_dict(tailed[0])["injected_memory_uris"],
+                ["memory://sessions/floor-ok/s1"],
+            )
 
     def test_sandbox_cli_adapter_covers_all_policies_and_container_states(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

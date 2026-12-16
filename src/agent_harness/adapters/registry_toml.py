@@ -28,7 +28,7 @@ _ALLOWED_TABLE_KEYS: dict[str, frozenset[str]] = {
         {"playbook", "skills", "context_files", "status_command", "status_timeout_seconds"}
     ),
     "memory": frozenset(
-        {"namespace", "tags", "recall_query", "recall_limit", "read_scopes", "write_scopes", "rag_enabled"}
+        {"namespace", "tags", "recall_query", "recall_limit", "read_scopes", "write_scopes", "rag_enabled", "min_bm25", "min_cosine"}
     ),
     "sandbox": frozenset({"policy", "project_dir", "justification", "policy_file", "net"}),
     "safety": frozenset(
@@ -355,6 +355,8 @@ class TomlAgentRegistry:
             memory_read_scopes=_expect_str_list(mem_tbl, "read_scopes", section="memory", path=path),
             memory_write_scopes=_expect_str_list(mem_tbl, "write_scopes", section="memory", path=path),
             memory_rag_enabled=_expect_bool(mem_tbl, "rag_enabled", section="memory", path=path, default=False),
+            memory_min_bm25=_expect_optional_float(mem_tbl, "min_bm25", section="memory", path=path),
+            memory_min_cosine=_expect_optional_float(mem_tbl, "min_cosine", section="memory", path=path),
             sandbox_policy=cast(SandboxPolicy, policy_raw),
             sandbox_project_dir=_expect_str(sbx_tbl, "project_dir", section="sandbox", path=path, default=""),
             sandbox_justification=_expect_str(sbx_tbl, "justification", section="sandbox", path=path, default=""),

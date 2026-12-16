@@ -78,7 +78,18 @@ class MemoryPort(Protocol):
         namespace: str | None = None,
         kind: str | None = None,
         tags: tuple[str, ...] = (),
+        min_bm25: float | None = None,
+        min_cosine: float | None = None,
     ) -> list[MemoryHit]: ...
+
+    def record_inject(
+        self,
+        *,
+        uris: Sequence[str],
+        actor: str,
+        read_scopes: tuple[str, ...],
+        trace_id: str = "",
+    ) -> int: ...
 
     def put(
         self,
